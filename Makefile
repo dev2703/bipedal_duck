@@ -27,4 +27,4 @@ stand:
 	PYTHONPATH=. uv run mjpython scripts/torque_sweep.py --view
 
 test:
-	PYTHONPATH=. uv run python -m unittest discover -s tests -v
+	uv run pytest

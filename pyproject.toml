@@ -5,3 +5,12 @@ requires-python = ">=3.11"
 dependencies = [
     "mujoco>=3.2",
 ]
+
+[dependency-groups]
+dev = [
+    "pytest>=8.0",
+]
+
+[tool.pytest.ini_options]
+pythonpath = ["."]
+testpaths = ["tests"]
