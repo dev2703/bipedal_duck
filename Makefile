@@ -18,7 +18,7 @@ assets:
 	fi
 
 doctor:
-	uv run python scripts/doctor.py
+	uv run python scripts/test.py
 
 sweep:
 	PYTHONPATH=. uv run python scripts/torque_sweep.py
