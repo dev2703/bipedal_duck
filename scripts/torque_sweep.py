@@ -4,60 +4,59 @@ import argparse
 import time
 import mujoco
 import numpy as np
-from sim.duck import STS3215_STALL_NM, build_model, reset_standing, standing_ctrl
+from sim.duck import RAMP_S, STS3215_STALL_NM, build_model, reset_standing, standing_ctrl
 
 SKUS = (("Base (Pi0 +0g)", 0), ("Edge (Pi5 +60g)", 60))
 HEAD_STEPS_G = range(0, 301, 50)
 
 
+def _max_pct(model: mujoco.MjModel, forces: np.ndarray) -> tuple[float, str]:
+    idx = int(forces.argmax())
+    return float(forces[idx] / STS3215_STALL_NM * 100.0), model.actuator(idx).name
+
+
 def run_rollout(trunk_g: int, head_g: int, duration_s: float = 10.0) -> dict:
     """Simulate crouched standing with head bob and 2.5N pushes, returning pass metrics."""
     model = build_model("position", trunk_g / 1000.0, head_g / 1000.0)
-    data = mujoco.MjData(model)
-    reset_standing(model, data)
+    data = reset_standing(model)
 
     dt = model.opt.timestep
     steps = int(duration_s / dt)
-    measure_start = int(0.5 / dt)
+    measure_start = int(RAMP_S / dt)
     trunk_id = model.body("trunk_assembly").id
     floor_id = model.body("floor").id
 
     peak = np.zeros(model.nu)
-    sq = np.zeros(model.nu)
+    sq_force = np.zeros(model.nu)
     fell = False
     self_col = False
 
     for k in range(steps):
         t = k * dt
         data.ctrl[:] = standing_ctrl(t)
-        push_x = 2.5 if 3.0 <= t < 3.15 else 0.0
-        push_y = 2.5 if 6.0 <= t < 6.15 else 0.0
-        data.xfrc_applied[trunk_id, :3] = [push_x, push_y, 0.0]
+        data.xfrc_applied[trunk_id, :2] = [2.5 if 3.0 <= t < 3.15 else 0.0, 2.5 if 6.0 <= t < 6.15 else 0.0]
         mujoco.mj_step(model, data)
 
-        fell = fell or data.qpos[2] < 0.12
-        for c in data.contact[: data.ncon]:
-            if model.geom_bodyid[c.geom1] != floor_id and model.geom_bodyid[c.geom2] != floor_id:
-                self_col = True
+        fell = fell or data.qpos[2] < 0.12 or data.xmat[trunk_id, 8] < 0.7
+        if not self_col:
+            self_col = any(
+                model.geom_bodyid[c.geom1] != floor_id and model.geom_bodyid[c.geom2] != floor_id
+                for c in data.contact[: data.ncon]
+            )
         if k >= measure_start:
             force = np.abs(data.actuator_force)
             peak = np.maximum(peak, force)
-            sq += force * force
+            sq_force += force * force
 
-    rms = np.sqrt(sq / max(1, steps - measure_start))
-    peak_idx = int(peak.argmax())
-    rms_idx = int(rms.argmax())
-    peak_pct = float(peak[peak_idx] / STS3215_STALL_NM * 100.0)
-    rms_pct = float(rms[rms_idx] / STS3215_STALL_NM * 100.0)
+    peak_pct, peak_joint = _max_pct(model, peak)
+    rms_pct, rms_joint = _max_pct(model, np.sqrt(sq_force / max(1, steps - measure_start)))
     return {
-        "trunk_g": trunk_g,
-        "head_g": head_g,
         "fell": fell,
         "self_col": self_col,
         "peak_pct": peak_pct,
-        "peak_joint": model.actuator(peak_idx).name,
+        "peak_joint": peak_joint,
         "rms_pct": rms_pct,
-        "rms_joint": model.actuator(rms_idx).name,
+        "rms_joint": rms_joint,
         "passed": (not fell) and (not self_col) and peak_pct < 50.0 and rms_pct < 30.0,
     }
 
@@ -89,13 +88,13 @@ def run_viewer() -> None:
     import mujoco.viewer
 
     model = build_model("position")
-    data = mujoco.MjData(model)
-    reset_standing(model, data)
+    data = reset_standing(model)
     with mujoco.viewer.launch_passive(model, data) as viewer:
         while viewer.is_running():
             start = time.monotonic()
-            data.ctrl[:] = standing_ctrl(data.time)
-            mujoco.mj_step(model, data)
+            with viewer.lock():
+                data.ctrl[:] = standing_ctrl(data.time)
+                mujoco.mj_step(model, data)
             viewer.sync()
             if (rem := model.opt.timestep - (time.monotonic() - start)) > 0:
                 time.sleep(rem)
