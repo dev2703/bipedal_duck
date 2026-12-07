@@ -1,5 +1,3 @@
-"""Hardware Abstraction Layer (HAL v0) contract for Open Duck Mini v2."""
-
 from dataclasses import dataclass
 import mujoco
 import numpy as np
@@ -23,13 +21,16 @@ JOINTS: tuple[str, ...] = (
     "right_ankle",
 )
 HEAD_JOINTS: tuple[str, ...] = ("neck_pitch", "head_pitch", "head_yaw", "head_roll")
-# right_hip_pitch has +Y world axis in ODM v2 MJCF while left_hip_pitch has -Y.
+'''
+    right_hip_pitch has +Y 
+    left_hip_pitch has -Y.
+'''
 DEFAULT_SIGNS: dict[str, float] = {"right_hip_pitch": -1.0}
 
 
 @dataclass(frozen=True)
 class Obs:
-    """Logical-space simulation state snapshot ordered by JOINTS."""
+    """space simulation state by JOINTS."""
 
     t: float
     qpos: np.ndarray
@@ -40,7 +41,7 @@ class Obs:
 
 
 class SimHAL:
-    """Name-based MuJoCo backend enforcing joint ordering, signs, offsets, and limits."""
+    """joint ordering, signs, offsets, and limits."""
 
     def __init__(
         self,
@@ -88,7 +89,9 @@ class SimHAL:
         )
 
     def apply_targets(self, targets: dict[str, float]) -> None:
-        """Map logical targets through sign/offset table, clamp raw ctrlrange, and write."""
+
+        """Map targets through sign/offset"""
+
         vec = np.zeros(len(JOINTS), dtype=float)
         for name, val in targets.items():
             vec[self.index[name]] = val
@@ -100,7 +103,9 @@ class SimHAL:
         self.data.ctrl[self.act_ids] = raw
 
     def step(self, targets: dict[str, float], push_xy: tuple[float, float] = (0.0, 0.0)) -> Obs:
-        """Apply targets and trunk XY push force, advance one timestep, and return Obs."""
+       
+        """one timestep"""
+        
         self.apply_targets(targets)
         self.data.xfrc_applied[self.trunk_id, :2] = push_xy
         mujoco.mj_step(self.model, self.data)

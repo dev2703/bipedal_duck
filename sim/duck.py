@@ -1,4 +1,4 @@
-"""Shared dual-mode MuJoCo loader and standing controller for Open Duck Mini v2."""
+"""MuJoCo loader."""
 
 import math
 from pathlib import Path
