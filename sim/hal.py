@@ -1,3 +1,5 @@
+"""Hardware Abstraction Layer (HAL v0) contract for Open Duck Mini v2."""
+
 from dataclasses import dataclass
 import mujoco
 import numpy as np
@@ -21,16 +23,20 @@ JOINTS: tuple[str, ...] = (
     "right_ankle",
 )
 HEAD_JOINTS: tuple[str, ...] = ("neck_pitch", "head_pitch", "head_yaw", "head_roll")
-'''
-    right_hip_pitch has +Y 
-    left_hip_pitch has -Y.
-'''
-DEFAULT_SIGNS: dict[str, float] = {"right_hip_pitch": -1.0}
+ANTENNA_JOINTS: frozenset[str] = frozenset({"left_antenna", "right_antenna"})
+STS3215_STALL_NM = 1.86
+MG90S_STALL_NM = 0.20
+STALL_NM: dict[str, float] = {
+    j: MG90S_STALL_NM if j in ANTENNA_JOINTS else STS3215_STALL_NM for j in JOINTS
+}
+STALL_ARR: np.ndarray = np.array([STALL_NM[j] for j in JOINTS], dtype=float)
+# right_hip_pitch (+Y) and right_antenna mirror left-side axes; roll/yaw use right-handed world axes.
+DEFAULT_SIGNS: dict[str, float] = {"right_hip_pitch": -1.0, "right_antenna": -1.0}
 
 
 @dataclass(frozen=True)
 class Obs:
-    """space simulation state by JOINTS."""
+    """Logical-space simulation state snapshot ordered by JOINTS."""
 
     t: float
     qpos: np.ndarray
@@ -41,7 +47,7 @@ class Obs:
 
 
 class SimHAL:
-    """joint ordering, signs, offsets, and limits."""
+    """Name-based MuJoCo backend enforcing joint ordering, signs, offsets, and limits."""
 
     def __init__(
         self,
@@ -53,17 +59,34 @@ class SimHAL:
         self.data = mujoco.MjData(model)
         mujoco.mj_forward(model, self.data)
 
+        self.base_id = model.body("base").id
+        if (
+            model.body_jntnum[self.base_id] < 1
+            or model.jnt_type[model.body_jntadr[self.base_id]] != mujoco.mjtJoint.mjJNT_FREE
+        ):
+            raise ValueError("Model base body must have a freejoint")
+
         self.act_ids = [model.actuator(n).id for n in JOINTS]
+        if not np.all(model.actuator_biastype[self.act_ids] == mujoco.mjtBias.mjBIAS_AFFINE):
+            raise ValueError("SimHAL requires Mode B position actuators")
+
         self.qpos_adr = [model.jnt_qposadr[model.joint(n).id] for n in JOINTS]
         self.dof_adr = [model.jnt_dofadr[model.joint(n).id] for n in JOINTS]
         self.trunk_id = model.body("trunk_assembly").id
         self.floor_id = model.body("floor").id
+        self.index = {n: i for i, n in enumerate(JOINTS)}
 
         sign_map = DEFAULT_SIGNS if signs is None else signs
-        offset_map = offsets or {}
+        offset_map = {} if offsets is None else offsets
+        unknown = (sign_map.keys() | offset_map.keys()) - self.index.keys()
+        if unknown:
+            raise ValueError(f"Unknown joint(s) in calibration: {sorted(unknown)}")
+        bad_signs = {k: v for k, v in sign_map.items() if v not in (-1.0, 1.0)}
+        if bad_signs:
+            raise ValueError(f"Calibration signs must be +-1: {bad_signs}")
+
         self.signs = np.array([sign_map.get(n, 1.0) for n in JOINTS], dtype=float)
         self.offsets = np.array([offset_map.get(n, 0.0) for n in JOINTS], dtype=float)
-        self.index = {n: i for i, n in enumerate(JOINTS)}
 
     def joint_limits(self, name: str) -> tuple[float, float]:
         """Return logical (min, max) bounds for one joint."""
@@ -84,17 +107,19 @@ class SimHAL:
             qpos=(self.data.qpos[self.qpos_adr] - self.offsets) * self.signs,
             qvel=self.data.qvel[self.dof_adr] * self.signs,
             torque=self.data.actuator_force[self.act_ids] * self.signs,
-            root_z=float(self.data.qpos[2]),
+            root_z=float(self.data.xpos[self.base_id, 2]),
             trunk_up_z=float(self.data.xmat[self.trunk_id, 8]),
         )
 
     def apply_targets(self, targets: dict[str, float]) -> None:
-
-        """Map targets through sign/offset"""
-
-        vec = np.zeros(len(JOINTS), dtype=float)
-        for name, val in targets.items():
-            vec[self.index[name]] = val
+        """Validate full finite targets, apply sign/offset, clip ctrlrange, and write."""
+        if targets.keys() != self.index.keys():
+            missing = sorted(self.index.keys() - targets.keys())
+            extra = sorted(targets.keys() - self.index.keys())
+            raise ValueError(f"Targets mismatch: missing={missing}, extra={extra}")
+        vec = np.array([targets[n] for n in JOINTS], dtype=float)
+        if not np.all(np.isfinite(vec)):
+            raise ValueError("Target values must be finite")
         raw = vec * self.signs + self.offsets
         limited = self.model.actuator_ctrllimited[self.act_ids].astype(bool)
         if limited.any():
@@ -103,9 +128,7 @@ class SimHAL:
         self.data.ctrl[self.act_ids] = raw
 
     def step(self, targets: dict[str, float], push_xy: tuple[float, float] = (0.0, 0.0)) -> Obs:
-       
-        """one timestep"""
-        
+        """Apply targets and trunk XY push force, advance one timestep, and return Obs."""
         self.apply_targets(targets)
         self.data.xfrc_applied[self.trunk_id, :2] = push_xy
         mujoco.mj_step(self.model, self.data)
@@ -113,8 +136,7 @@ class SimHAL:
 
     def has_self_collision(self) -> bool:
         """Return True if any active contact pair excludes the floor."""
-        return any(
-            self.model.geom_bodyid[c.geom1] != self.floor_id
-            and self.model.geom_bodyid[c.geom2] != self.floor_id
-            for c in self.data.contact[: self.data.ncon]
-        )
+        if not self.data.ncon:
+            return False
+        bodies = self.model.geom_bodyid[self.data.contact.geom]
+        return bool((bodies != self.floor_id).all(axis=1).any())

@@ -4,8 +4,8 @@ import argparse
 import threading
 import time
 import numpy as np
-from sim.duck import RAMP_S, STS3215_STALL_NM, build_model, standing_targets
-from sim.hal import HEAD_JOINTS, JOINTS, SimHAL
+from sim.duck import RAMP_S, build_model, standing_targets
+from sim.hal import HEAD_JOINTS, JOINTS, STALL_ARR, SimHAL
 
 SKUS = (("Base (Pi0 +0g)", 0), ("Edge (Pi5 +60g)", 60))
 HEAD_STEPS_G = range(0, 301, 50)
@@ -51,8 +51,9 @@ class HeadTeleop:
 
 
 def _max_pct(forces: np.ndarray) -> tuple[float, str]:
-    idx = int(forces.argmax())
-    return float(forces[idx] / STS3215_STALL_NM * 100.0), JOINTS[idx]
+    pcts = forces / STALL_ARR * 100.0
+    idx = int(pcts.argmax())
+    return float(pcts[idx]), JOINTS[idx]
 
 
 def run_rollout(trunk_g: int, head_g: int, duration_s: float = 10.0) -> dict:
@@ -80,14 +81,16 @@ def run_rollout(trunk_g: int, head_g: int, duration_s: float = 10.0) -> dict:
 
     peak_pct, peak_joint = _max_pct(peak)
     rms_pct, rms_joint = _max_pct(np.sqrt(sq_force / max(1, steps - measure_start)))
+    warned = int(hal.data.warning.number.sum()) > 0
     return {
         "fell": fell,
         "self_col": self_col,
+        "warned": warned,
         "peak_pct": peak_pct,
         "peak_joint": peak_joint,
         "rms_pct": rms_pct,
         "rms_joint": rms_joint,
-        "passed": (not fell) and (not self_col) and peak_pct < 50.0 and rms_pct < 30.0,
+        "passed": (not fell) and (not self_col) and (not warned) and peak_pct < 50.0 and rms_pct < 30.0,
     }
 
 

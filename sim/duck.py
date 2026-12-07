@@ -1,12 +1,12 @@
-"""MuJoCo loader."""
+"""Shared dual-mode MuJoCo loader and standing controller for Open Duck Mini v2."""
 
 import math
 from pathlib import Path
 from typing import Literal
 import mujoco
+from sim.hal import JOINTS, STALL_NM
 
 SCENE_PATH = Path(__file__).resolve().parents[1] / "third_party/open_duck_mini_v2/scene.xml"
-STS3215_STALL_NM = 1.86
 INIT_Z = 0.195
 RAMP_S = 0.5
 # Symmetric logical pose in HAL space (SimHAL handles right_hip_pitch sign flip).
@@ -40,9 +40,10 @@ def build_model(
             body.mass += delta
     if mode == "position":
         for act in spec.actuators:
+            stall = STALL_NM[act.name]
             act.inheritrange = 1.0
             act.forcelimited = True
-            act.forcerange = [-STS3215_STALL_NM, STS3215_STALL_NM]
+            act.forcerange = [-stall, stall]
             act.biastype = mujoco.mjtBias.mjBIAS_AFFINE
             act.gainprm[0] = kp
             act.biasprm[:3] = [0.0, -kp, -kv]
@@ -50,9 +51,11 @@ def build_model(
 
 
 def standing_targets(t: float, head_override: dict[str, float] | None = None) -> dict[str, float]:
-    """Return logical joint targets for crouched stance and head motion."""
+    """Return full 16-joint logical targets for crouched stance and head motion."""
     ramp = min(1.0, t / RAMP_S)
-    targets = {joint: val * ramp for joint, val in CROUCH_POSE.items()}
+    targets = dict.fromkeys(JOINTS, 0.0)
+    for joint, val in CROUCH_POSE.items():
+        targets[joint] = val * ramp
     if head_override is not None:
         targets.update(head_override)
     else:

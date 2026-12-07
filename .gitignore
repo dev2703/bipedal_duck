@@ -4,4 +4,5 @@ __pycache__/
 third_party/
 .DS_Store
 docs/adr/ADR-0001.md
+MUJOCO_LOG.TXT
 
