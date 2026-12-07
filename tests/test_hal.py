@@ -1,16 +1,22 @@
-"""Pytest suite for SimHAL safety guards, HeadTeleop, and standing targets."""
+"""Pytest suite for SimHAL safety guards, HeadTeleop, payloads, and standing targets."""
 
 import mujoco
 import pytest
-from scripts.torque_sweep import HeadTeleop
 from sim.duck import SCENE_PATH, build_model, standing_targets
 from sim.hal import HEAD_JOINTS, JOINTS, MG90S_STALL_NM, STS3215_STALL_NM, SimHAL
+from sim.teleop import KEY_CENTER, KEY_DOWN, KEY_LEFT, KEY_RIGHT, KEY_TOGGLE, KEY_UP, HeadTeleop
+
+
+@pytest.fixture(scope="module")
+def pos_model() -> mujoco.MjModel:
+    """Compile the baseline Mode B position-controlled model once per module."""
+    return build_model("position")
 
 
 @pytest.fixture
-def teleop() -> HeadTeleop:
+def teleop(pos_model: mujoco.MjModel) -> HeadTeleop:
     """Create a HeadTeleop instance bound to Mode B head joint limits."""
-    hal = SimHAL(build_model("position"))
+    hal = SimHAL(pos_model)
     return HeadTeleop({j: hal.joint_limits(j) for j in HEAD_JOINTS})
 
 
@@ -23,14 +29,14 @@ def test_rejects_bolted_model_and_mode_a() -> None:
         SimHAL(build_model("motor"))
 
 
-def test_rejects_bad_calibration_and_targets() -> None:
+def test_rejects_bad_calibration_and_targets(pos_model: mujoco.MjModel) -> None:
     """Verify calibration validation and strict complete/finite target checks."""
     with pytest.raises(ValueError, match="Unknown"):
-        SimHAL(build_model("position"), offsets={"rigth_hip_pitch": 0.1})
+        SimHAL(pos_model, offsets={"rigth_hip_pitch": 0.1})
     with pytest.raises(ValueError, match="signs"):
-        SimHAL(build_model("position"), signs={"head_yaw": 0.5})
+        SimHAL(pos_model, signs={"head_yaw": 0.5})
 
-    hal = SimHAL(build_model("position"))
+    hal = SimHAL(pos_model)
     with pytest.raises(ValueError, match="missing="):
         hal.apply_targets({"head_yaw": 0.2})
 
@@ -42,9 +48,9 @@ def test_rejects_bad_calibration_and_targets() -> None:
             hal.apply_targets({**full, "head_yaw": bad})
 
 
-def test_sign_offset_limits_obs_and_self_collision() -> None:
+def test_sign_offset_limits_obs_and_self_collision(pos_model: mujoco.MjModel) -> None:
     """Verify sign/offset mapping, per-actuator limits, obs fields, and collision check."""
-    hal = SimHAL(build_model("position"), offsets={"head_yaw": 0.1})
+    hal = SimHAL(pos_model, offsets={"head_yaw": 0.1})
     full = dict.fromkeys(JOINTS, 0.0)
     hal.apply_targets({**full, "right_hip_pitch": -0.35, "right_antenna": 0.25, "head_yaw": 9.9})
 
@@ -77,38 +83,56 @@ def test_sign_offset_limits_obs_and_self_collision() -> None:
     assert hal.has_self_collision()
 
 
+def test_offset_payload_mass_and_com(pos_model: mujoco.MjModel) -> None:
+    """Verify negative payload rejection, added mass, and forward head CoM shift."""
+    with pytest.raises(ValueError, match=">= 0"):
+        build_model("position", trunk_delta_kg=-0.01)
+    with pytest.raises(ValueError, match=">= 0"):
+        build_model("position", head_delta_kg=-0.01)
+
+    loaded = build_model("position", trunk_delta_kg=0.06, head_delta_kg=0.10)
+    assert loaded.body_mass.sum() == pytest.approx(pos_model.body_mass.sum() + 0.16)
+
+    d0, d1 = mujoco.MjData(pos_model), mujoco.MjData(loaded)
+    mujoco.mj_forward(pos_model, d0)
+    mujoco.mj_forward(loaded, d1)
+    h0 = pos_model.body("head_assembly").id
+    h1 = loaded.body("head_assembly").id
+    assert d1.subtree_com[h1, 0] > d0.subtree_com[h0, 0] + 0.005
+
+
 @pytest.mark.parametrize(
-    "key,joint,sign",
+    "keycode,joint,sign",
     [
-        ("W", "neck_pitch", 1),
-        ("S", "neck_pitch", -1),
-        ("I", "head_pitch", 1),
-        ("K", "head_pitch", -1),
-        ("J", "head_yaw", 1),
-        ("L", "head_yaw", -1),
-        ("U", "head_roll", 1),
-        ("O", "head_roll", -1),
+        (KEY_UP, "head_pitch", 1),
+        (KEY_DOWN, "head_pitch", -1),
+        (KEY_LEFT, "head_yaw", 1),
+        (KEY_RIGHT, "head_yaw", -1),
+        (ord("7"), "neck_pitch", 1),
+        (ord("6"), "neck_pitch", -1),
+        (ord("9"), "head_roll", 1),
+        (ord("8"), "head_roll", -1),
     ],
 )
-def test_head_teleop_keys(teleop: HeadTeleop, key: str, joint: str, sign: int) -> None:
-    """Verify every head teleop key binding moves its joint in the expected direction."""
+def test_head_teleop_keys(teleop: HeadTeleop, keycode: int, joint: str, sign: int) -> None:
+    """Verify every non-clashing teleop key moves its joint in the expected direction."""
     assert teleop.head_override() is None
-    teleop.on_key(ord(key))
+    teleop.on_key(keycode)
     ov = teleop.head_override()
     assert ov is not None and ov[joint] * sign > 0.0
 
 
 def test_head_teleop_clamp_center_toggle(teleop: HeadTeleop) -> None:
-    """Verify teleop clamping, centering ('C'), and two-way toggle ('M')."""
+    """Verify teleop clamping, centering (','), and two-way toggle ('.')."""
     for _ in range(30):
-        teleop.on_key(ord("I"))
-    assert teleop.head_override()["head_pitch"] == pytest.approx(teleop._limits["head_pitch"][1])
+        teleop.on_key(KEY_UP)
+    assert teleop.head_override()["head_pitch"] == pytest.approx(teleop.limits["head_pitch"][1])
 
-    teleop.on_key(ord("C"))
+    teleop.on_key(KEY_CENTER)
     assert teleop.head_override() == dict.fromkeys(HEAD_JOINTS, 0.0)
-    teleop.on_key(ord("M"))
+    teleop.on_key(KEY_TOGGLE)
     assert teleop.head_override() is None
-    teleop.on_key(ord("M"))
+    teleop.on_key(KEY_TOGGLE)
     assert teleop.head_override() == dict.fromkeys(HEAD_JOINTS, 0.0)
 
 

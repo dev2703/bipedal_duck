@@ -21,10 +21,10 @@ doctor:
 	uv run python -m scripts.test
 
 sweep:
-	PYTHONPATH=. uv run python scripts/torque_sweep.py
+	uv run python -m scripts.torque_sweep
 
 stand:
-	PYTHONPATH=. uv run mjpython scripts/torque_sweep.py --view
+	uv run mjpython -m scripts.stand
 
 test:
 	uv run pytest
