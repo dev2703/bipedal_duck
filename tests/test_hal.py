@@ -21,13 +21,24 @@ def teleop(pos_model: mujoco.MjModel) -> HeadTeleop:
     return HeadTeleop({j: hal.joint_limits(j) for j in HEAD_JOINTS})
 
 
-def test_rejects_bolted_model_and_mode_a() -> None:
-    """Verify SimHAL rejects fixed-base scenes and Mode A motor models."""
+def test_rejects_invalid_models_and_mode_mismatch(pos_model: mujoco.MjModel) -> None:
+    """Verify SimHAL rejects invalid models and cross-mode commands."""
     bolted = mujoco.MjModel.from_xml_path(str(SCENE_PATH.with_name("scene_position.xml")))
     with pytest.raises(ValueError, match="freejoint"):
         SimHAL(bolted)
+    raw_motor = mujoco.MjModel.from_xml_path(str(SCENE_PATH))
+    with pytest.raises(ValueError, match="ctrl-limited"):
+        SimHAL(raw_motor)
+    spec = mujoco.MjSpec.from_file(str(SCENE_PATH))
+    spec.actuators[0].biastype = mujoco.mjtBias.mjBIAS_AFFINE
+    with pytest.raises(ValueError, match="uniform"):
+        SimHAL(spec.compile())
+
+    full = dict.fromkeys(JOINTS, 0.0)
     with pytest.raises(ValueError, match="Mode B"):
-        SimHAL(build_model("motor"))
+        SimHAL(build_model("motor")).apply_targets(full)
+    with pytest.raises(ValueError, match="Mode A"):
+        SimHAL(pos_model).apply_torques(full)
 
 
 def test_rejects_bad_calibration_and_targets(pos_model: mujoco.MjModel) -> None:
@@ -98,14 +109,15 @@ def test_sign_offset_limits_obs_and_self_collision(pos_model: mujoco.MjModel) ->
 
 def test_offset_payload_mass_and_com(pos_model: mujoco.MjModel) -> None:
     """Verify invalid payload rejection, added mass, and forward head CoM shift."""
-    with pytest.raises(ValueError, match=">= 0"):
-        build_model("position", trunk_delta_kg=-0.01)
-    with pytest.raises(ValueError, match=">= 0"):
-        build_model("position", head_delta_kg=-0.01)
-    with pytest.raises(ValueError, match="finite"):
-        build_model("position", trunk_delta_kg=float("nan"))
-    with pytest.raises(ValueError, match="finite"):
-        build_model("position", head_delta_kg=float("inf"))
+    invalid_cases = (
+        ({"trunk_delta_kg": -0.01}, ">= 0"),
+        ({"head_delta_kg": -0.01}, ">= 0"),
+        ({"trunk_delta_kg": float("nan")}, "finite"),
+        ({"head_delta_kg": float("inf")}, "finite"),
+    )
+    for kwargs, match in invalid_cases:
+        with pytest.raises(ValueError, match=match):
+            build_model("position", **kwargs)
 
     loaded = build_model("position", trunk_delta_kg=0.06, head_delta_kg=0.10)
     assert loaded.body_mass.sum() == pytest.approx(pos_model.body_mass.sum() + 0.16)
@@ -128,6 +140,27 @@ def test_motor_mode_torque_limits() -> None:
         assert motor.actuator_ctrllimited[aid]
         assert motor.actuator_forcerange[aid].tolist() == [-stall, stall]
         assert motor.actuator_ctrlrange[aid].tolist() == [-stall, stall]
+
+
+def test_mode_a_torque_signs_no_offset_and_limits(pos_model: mujoco.MjModel) -> None:
+    """Verify Mode A applies signs without position offsets, clips stall, and reads jnt_range."""
+    hal_a = SimHAL(build_model("motor"), offsets={"head_yaw": 0.1})
+    hal_b = SimHAL(pos_model, offsets={"head_yaw": 0.1})
+    for joint in HEAD_JOINTS:
+        assert hal_a.joint_limits(joint) == pytest.approx(hal_b.joint_limits(joint))
+
+    full = dict.fromkeys(JOINTS, 0.0)
+    yaw_aid = hal_a.act_ids[hal_a.index["head_yaw"]]
+    hal_a.apply_torques({**full, "right_hip_pitch": 0.4, "head_yaw": 0.5})
+    assert hal_a.data.ctrl[hal_a.act_ids[hal_a.index["right_hip_pitch"]]] == pytest.approx(-0.4)
+    assert hal_a.data.ctrl[yaw_aid] == pytest.approx(0.5)
+
+    hal_a.apply_torques({**full, "head_yaw": 5.0})
+    assert hal_a.data.ctrl[yaw_aid] == pytest.approx(STS3215_STALL_NM)
+    obs = hal_a.step_torque(full)
+    assert obs.t > 0.0
+    assert obs.qpos.shape == (len(JOINTS),)
+    assert hal_a.data.ctrl[yaw_aid] == pytest.approx(0.0)
 
 
 @pytest.mark.parametrize(

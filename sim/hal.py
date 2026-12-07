@@ -1,6 +1,7 @@
 """Hardware Abstraction Layer (HAL v0) contract for Open Duck Mini v2."""
 
 from dataclasses import dataclass
+from typing import Literal
 
 import mujoco
 import numpy as np
@@ -23,6 +24,7 @@ JOINTS: tuple[str, ...] = (
     "right_knee",
     "right_ankle",
 )
+_JOINT_SET: frozenset[str] = frozenset(JOINTS)
 HEAD_JOINTS: tuple[str, ...] = ("neck_pitch", "head_pitch", "head_yaw", "head_roll")
 ANTENNA_JOINTS: frozenset[str] = frozenset({"left_antenna", "right_antenna"})
 STS3215_STALL_NM = 1.86
@@ -34,6 +36,18 @@ STALL_ARR: np.ndarray = np.array([STALL_NM[j] for j in JOINTS], dtype=float)
 # right_hip_pitch (+Y) and right_antenna mirror left-side axes;
 # roll/yaw use right-handed world axes.
 DEFAULT_SIGNS: dict[str, float] = {"right_hip_pitch": -1.0, "right_antenna": -1.0}
+
+
+def pack_joints(values: dict[str, float], label: str = "Targets") -> np.ndarray:
+    """Validate full finite 16-joint dict and pack into a JOINTS-ordered float array."""
+    if values.keys() != _JOINT_SET:
+        missing = sorted(_JOINT_SET - values.keys())
+        extra = sorted(values.keys() - _JOINT_SET)
+        raise ValueError(f"{label} mismatch: missing={missing}, extra={extra}")
+    vec = np.array([values[n] for n in JOINTS], dtype=float)
+    if not np.all(np.isfinite(vec)):
+        raise ValueError(f"{label} values must be finite")
+    return vec
 
 
 @dataclass(frozen=True)
@@ -69,8 +83,17 @@ class SimHAL:
             raise ValueError("Model base body must have a freejoint")
 
         self.act_ids = [model.actuator(n).id for n in JOINTS]
-        if not np.all(model.actuator_biastype[self.act_ids] == mujoco.mjtBias.mjBIAS_AFFINE):
-            raise ValueError("SimHAL requires Mode B position actuators")
+        bias = model.actuator_biastype[self.act_ids]
+        if np.all(bias == mujoco.mjtBias.mjBIAS_AFFINE):
+            self.mode: Literal["motor", "position"] = "position"
+        elif np.all(bias == mujoco.mjtBias.mjBIAS_NONE):
+            if not np.all(model.actuator_ctrllimited[self.act_ids]):
+                raise ValueError("Mode A motor actuators must be ctrl-limited")
+            self.mode = "motor"
+        else:
+            raise ValueError(
+                "SimHAL requires uniform Mode A (motor) or Mode B (position) actuators"
+            )
 
         self.qpos_adr = [model.jnt_qposadr[model.joint(n).id] for n in JOINTS]
         self.dof_adr = [model.jnt_dofadr[model.joint(n).id] for n in JOINTS]
@@ -93,12 +116,12 @@ class SimHAL:
         self.offsets = np.array([offset_map.get(n, 0.0) for n in JOINTS], dtype=float)
 
     def joint_limits(self, name: str) -> tuple[float, float]:
-        """Return logical (min, max) bounds for one joint."""
+        """Return logical (min, max) position bounds for one joint."""
         i = self.index[name]
         aid = self.act_ids[i]
         raw = (
             self.model.actuator_ctrlrange[aid]
-            if self.model.actuator_ctrllimited[aid]
+            if self.mode == "position" and self.model.actuator_ctrllimited[aid]
             else self.model.jnt_range[self.model.joint(name).id]
         )
         a, b = (raw - self.offsets[i]) * self.signs[i]
@@ -115,31 +138,44 @@ class SimHAL:
             trunk_up_z=float(self.data.xmat[self.trunk_id, 8]),
         )
 
-    def apply_targets(self, targets: dict[str, float]) -> None:
-        """Validate full finite targets, apply sign/offset, clip ctrlrange, and write."""
-        if targets.keys() != self.index.keys():
-            missing = sorted(self.index.keys() - targets.keys())
-            extra = sorted(targets.keys() - self.index.keys())
-            raise ValueError(f"Targets mismatch: missing={missing}, extra={extra}")
-        vec = np.array([targets[n] for n in JOINTS], dtype=float)
-        if not np.all(np.isfinite(vec)):
-            raise ValueError("Target values must be finite")
-        raw = vec * self.signs + self.offsets
+    def _write_ctrl(self, raw: np.ndarray) -> None:
         limited = self.model.actuator_ctrllimited[self.act_ids].astype(bool)
         if limited.any():
             cr = self.model.actuator_ctrlrange[self.act_ids]
             raw[limited] = np.clip(raw[limited], cr[limited, 0], cr[limited, 1])
         self.data.ctrl[self.act_ids] = raw
 
-    def step(
-        self, targets: dict[str, float], push_xy: tuple[float, float] | None = None
-    ) -> Obs:
-        """Apply targets and optional trunk XY push force, step once, and return Obs."""
-        self.apply_targets(targets)
+    def _advance(self, push_xy: tuple[float, float] | None) -> Obs:
         if push_xy is not None:
             self.data.xfrc_applied[self.trunk_id, :2] = push_xy
         mujoco.mj_step(self.model, self.data)
         return self.read_obs()
+
+    def apply_targets(self, targets: dict[str, float]) -> None:
+        """Validate Mode B targets, apply sign/offset, clip ctrlrange, and write."""
+        if self.mode != "position":
+            raise ValueError("apply_targets requires Mode B position actuators")
+        self._write_ctrl(pack_joints(targets, "Targets") * self.signs + self.offsets)
+
+    def apply_torques(self, torques: dict[str, float]) -> None:
+        """Validate Mode A torques, apply sign (no offsets), clip ctrlrange, and write."""
+        if self.mode != "motor":
+            raise ValueError("apply_torques requires Mode A motor actuators")
+        self._write_ctrl(pack_joints(torques, "Torques") * self.signs)
+
+    def step(
+        self, targets: dict[str, float], push_xy: tuple[float, float] | None = None
+    ) -> Obs:
+        """Apply Mode B targets and optional trunk push, step once, and return Obs."""
+        self.apply_targets(targets)
+        return self._advance(push_xy)
+
+    def step_torque(
+        self, torques: dict[str, float], push_xy: tuple[float, float] | None = None
+    ) -> Obs:
+        """Apply Mode A torques and optional trunk push, step once, and return Obs."""
+        self.apply_torques(torques)
+        return self._advance(push_xy)
 
     def has_self_collision(self) -> bool:
         """Return True if any active contact pair excludes the floor."""
