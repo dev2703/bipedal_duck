@@ -172,3 +172,29 @@ def test_standing_targets_symmetry_and_override() -> None:
     assert targets["left_hip_pitch"] == pytest.approx(targets["right_hip_pitch"])
     assert targets["head_yaw"] == 0.5
     assert targets["neck_pitch"] == 0.0
+
+
+def test_dt_matches_model_timestep_and_obs_t_advances(pos_model: mujoco.MjModel) -> None:
+    """Verify `dt` is the positive model timestep and Obs.t advances by exactly dt per step."""
+    hal = SimHAL(pos_model)
+    assert hal.dt > 0.0
+    assert hal.dt == pos_model.opt.timestep
+    obs = hal.read_obs()
+    for _ in range(5):
+        prev = obs.t
+        obs = hal.step(standing_targets(obs.t))
+        assert obs.t - prev == pytest.approx(hal.dt, abs=1e-12)
+    assert obs.t == pytest.approx(5 * hal.dt)
+
+
+def test_sim_warnings_clean_then_badqpos(pos_model: mujoco.MjModel) -> None:
+    """Verify sim_warnings is {} on a clean rollout and names BADQPOS after NaN qpos."""
+    hal = SimHAL(pos_model)
+    obs = hal.read_obs()
+    for _ in range(100):
+        obs = hal.step(standing_targets(obs.t))
+    assert hal.sim_warnings() == {}
+
+    hal.data.qpos[hal.qpos_adr[0]] = float("nan")
+    hal.step(standing_targets(obs.t))
+    assert hal.sim_warnings() == {"BADQPOS": 1}

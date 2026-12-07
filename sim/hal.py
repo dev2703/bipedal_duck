@@ -1,4 +1,10 @@
-"""Hardware Abstraction Layer (HAL v0) contract for Open Duck Mini v2."""
+"""Hardware Abstraction Layer (HAL v0) contract for Open Duck Mini v2.
+
+Controllers consume `Obs` (logical joint space, ordered by JOINTS) and drive the robot via
+`step` / `apply_targets`, timing themselves with `Obs.t` and `dt`. Anything MuJoCo-specific
+(`model`, `data`, `has_self_collision`, `sim_warnings`, push forces) is sim-only: a hardware
+adapter for real servos need not provide it.
+"""
 
 from dataclasses import dataclass
 
@@ -49,7 +55,12 @@ class Obs:
 
 
 class SimHAL:
-    """Name-based MuJoCo backend enforcing joint ordering, signs, offsets, and limits."""
+    """Name-based MuJoCo backend enforcing joint ordering, signs, offsets, and limits.
+
+    Portable contract: `JOINTS`, `Obs`, `dt`, `joint_limits`, `read_obs`, `apply_targets`,
+    `step`. Sim-only extras: `model`/`data` (viewer, tooling), `has_self_collision`,
+    `sim_warnings`, and the `push_xy` argument of `step`.
+    """
 
     def __init__(
         self,
@@ -91,6 +102,11 @@ class SimHAL:
 
         self.signs = np.array([sign_map.get(n, 1.0) for n in JOINTS], dtype=float)
         self.offsets = np.array([offset_map.get(n, 0.0) for n in JOINTS], dtype=float)
+
+    @property
+    def dt(self) -> float:
+        """Control/physics step in seconds (one `step` advances `Obs.t` by this)."""
+        return float(self.model.opt.timestep)
 
     def joint_limits(self, name: str) -> tuple[float, float]:
         """Return logical (min, max) bounds for one joint."""
@@ -147,3 +163,14 @@ class SimHAL:
             return False
         bodies = self.model.geom_bodyid[self.data.contact.geom]
         return bool((bodies != self.floor_id).all(axis=1).any())
+
+    def sim_warnings(self) -> dict[str, int]:
+        """Return nonzero MuJoCo warning counts keyed by name (e.g. "BADQPOS"); {} if clean.
+
+        Sim-only diagnostic: a hardware HAL would report its own faults instead.
+        """
+        return {
+            w.name.removeprefix("mjWARN_"): int(self.data.warning[w.value].number)
+            for w in mujoco.mjtWarning.__members__.values()
+            if w != mujoco.mjtWarning.mjNWARNING and self.data.warning[w.value].number
+        }
