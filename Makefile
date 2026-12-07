@@ -2,7 +2,7 @@ ODM_REPO := https://github.com/apirrone/Open_Duck_Mini.git
 ODM_SHA := b23317a485b3cec7d8417f352478778b3475173c
 ODM_DIR := third_party/open_duck_mini_v2
 
-.PHONY: assets doctor sweep stand
+.PHONY: assets doctor sweep stand test
 
 assets:
 	@if [ ! -f "$(ODM_DIR)/scene.xml" ]; then \
@@ -25,3 +25,6 @@ sweep:
 
 stand:
 	PYTHONPATH=. uv run mjpython scripts/torque_sweep.py --view
+
+test:
+	PYTHONPATH=. uv run python -m unittest discover -s tests -v

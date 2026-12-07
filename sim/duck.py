@@ -4,18 +4,20 @@ import math
 from pathlib import Path
 from typing import Literal
 import mujoco
-import numpy as np
 
 SCENE_PATH = Path(__file__).resolve().parents[1] / "third_party/open_duck_mini_v2/scene.xml"
 STS3215_STALL_NM = 1.86
 INIT_Z = 0.195
 RAMP_S = 0.5
-# Actuator order: left leg (0-4), neck/head (5-8), antennas (9-10), right leg (11-15).
-# right_hip_pitch (13) has opposite world axis [+Y] relative to left_hip_pitch [-Y].
-CROUCH_Q = np.array(
-    [0, 0, -0.35, 0.70, -0.35, 0, 0, 0, 0, 0, 0, 0, 0, 0.35, 0.70, -0.35],
-    dtype=float,
-)
+# Symmetric logical pose in HAL space (SimHAL handles right_hip_pitch sign flip).
+CROUCH_POSE: dict[str, float] = {
+    "left_hip_pitch": -0.35,
+    "right_hip_pitch": -0.35,
+    "left_knee": 0.70,
+    "right_knee": 0.70,
+    "left_ankle": -0.35,
+    "right_ankle": -0.35,
+}
 
 
 def build_model(
@@ -47,18 +49,18 @@ def build_model(
     return spec.compile()
 
 
-def reset_standing(model: mujoco.MjModel) -> mujoco.MjData:
-    """Create and initialize floor-aligned standing simulation state."""
-    data = mujoco.MjData(model)
-    mujoco.mj_forward(model, data)
-    return data
-
-
-def standing_ctrl(t: float) -> np.ndarray:
-    """Return target positions for crouched stance and collision-free head bob."""
-    ctrl = CROUCH_Q * min(1.0, t / RAMP_S)
-    ctrl[5] = 0.30 * math.sin(2.0 * t)
-    ctrl[6] = -0.30 * math.sin(2.0 * t)
-    ctrl[7] = 0.45 * math.sin(1.5 * t)
-    ctrl[8] = 0.20 * math.sin(2.0 * t)
-    return ctrl
+def standing_targets(t: float, head_override: dict[str, float] | None = None) -> dict[str, float]:
+    """Return logical joint targets for crouched stance and head motion."""
+    ramp = min(1.0, t / RAMP_S)
+    targets = {joint: val * ramp for joint, val in CROUCH_POSE.items()}
+    if head_override is not None:
+        targets.update(head_override)
+    else:
+        s2 = math.sin(2.0 * t)
+        targets.update({
+            "neck_pitch": 0.30 * s2,
+            "head_pitch": -0.30 * s2,
+            "head_yaw": 0.45 * math.sin(1.5 * t),
+            "head_roll": 0.20 * s2,
+        })
+    return targets

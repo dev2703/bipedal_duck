@@ -1,55 +1,85 @@
-"""Torque-margin payload sweep and interactive viewer for crouched standing."""
+"""Torque-margin payload sweep and interactive teleop viewer for crouched standing."""
 
 import argparse
+import threading
 import time
-import mujoco
 import numpy as np
-from sim.duck import RAMP_S, STS3215_STALL_NM, build_model, reset_standing, standing_ctrl
+from sim.duck import RAMP_S, STS3215_STALL_NM, build_model, standing_targets
+from sim.hal import HEAD_JOINTS, JOINTS, SimHAL
 
 SKUS = (("Base (Pi0 +0g)", 0), ("Edge (Pi5 +60g)", 60))
 HEAD_STEPS_G = range(0, 301, 50)
+_KEY_DELTAS: dict[int, tuple[str, float]] = {
+    ord("W"): ("neck_pitch", 0.08),
+    ord("S"): ("neck_pitch", -0.08),
+    ord("I"): ("head_pitch", 0.08),
+    ord("K"): ("head_pitch", -0.08),
+    ord("J"): ("head_yaw", 0.10),
+    ord("L"): ("head_yaw", -0.10),
+    ord("U"): ("head_roll", 0.08),
+    ord("O"): ("head_roll", -0.08),
+}
 
 
-def _max_pct(model: mujoco.MjModel, forces: np.ndarray) -> tuple[float, str]:
+class HeadTeleop:
+    """Thread-safe keyboard head teleop controller for MuJoCo key_callback."""
+
+    def __init__(self, limits: dict[str, tuple[float, float]]) -> None:
+        self._limits = limits
+        self._lock = threading.Lock()
+        self.manual = False
+        self.targets: dict[str, float] = {j: 0.0 for j in HEAD_JOINTS}
+
+    def on_key(self, keycode: int) -> None:
+        """Handle GLFW keycode to adjust head joints, recenter, or toggle mode."""
+        with self._lock:
+            if keycode == ord("M"):
+                self.manual = not self.manual
+            elif keycode == ord("C"):
+                self.targets = {j: 0.0 for j in HEAD_JOINTS}
+                self.manual = True
+            elif action := _KEY_DELTAS.get(keycode):
+                joint, delta = action
+                lo, hi = self._limits[joint]
+                self.targets[joint] = max(lo, min(hi, self.targets[joint] + delta))
+                self.manual = True
+
+    def head_override(self) -> dict[str, float] | None:
+        """Return manual head targets when active, or None for automatic head bob."""
+        with self._lock:
+            return dict(self.targets) if self.manual else None
+
+
+def _max_pct(forces: np.ndarray) -> tuple[float, str]:
     idx = int(forces.argmax())
-    return float(forces[idx] / STS3215_STALL_NM * 100.0), model.actuator(idx).name
+    return float(forces[idx] / STS3215_STALL_NM * 100.0), JOINTS[idx]
 
 
 def run_rollout(trunk_g: int, head_g: int, duration_s: float = 10.0) -> dict:
     """Simulate crouched standing with head bob and 2.5N pushes, returning pass metrics."""
-    model = build_model("position", trunk_g / 1000.0, head_g / 1000.0)
-    data = reset_standing(model)
-
-    dt = model.opt.timestep
+    hal = SimHAL(build_model("position", trunk_g / 1000.0, head_g / 1000.0))
+    dt = hal.model.opt.timestep
     steps = int(duration_s / dt)
     measure_start = int(RAMP_S / dt)
-    trunk_id = model.body("trunk_assembly").id
-    floor_id = model.body("floor").id
 
-    peak = np.zeros(model.nu)
-    sq_force = np.zeros(model.nu)
+    peak = np.zeros(len(JOINTS))
+    sq_force = np.zeros(len(JOINTS))
     fell = False
     self_col = False
 
     for k in range(steps):
-        t = k * dt
-        data.ctrl[:] = standing_ctrl(t)
-        data.xfrc_applied[trunk_id, :2] = [2.5 if 3.0 <= t < 3.15 else 0.0, 2.5 if 6.0 <= t < 6.15 else 0.0]
-        mujoco.mj_step(model, data)
-
-        fell = fell or data.qpos[2] < 0.12 or data.xmat[trunk_id, 8] < 0.7
-        if not self_col:
-            self_col = any(
-                model.geom_bodyid[c.geom1] != floor_id and model.geom_bodyid[c.geom2] != floor_id
-                for c in data.contact[: data.ncon]
-            )
+        t = hal.data.time
+        push = (2.5 if 3.0 <= t < 3.15 else 0.0, 2.5 if 6.0 <= t < 6.15 else 0.0)
+        obs = hal.step(standing_targets(t), push)
+        fell = fell or obs.root_z < 0.12 or obs.trunk_up_z < 0.7
+        self_col = self_col or hal.has_self_collision()
         if k >= measure_start:
-            force = np.abs(data.actuator_force)
+            force = np.abs(obs.torque)
             peak = np.maximum(peak, force)
             sq_force += force * force
 
-    peak_pct, peak_joint = _max_pct(model, peak)
-    rms_pct, rms_joint = _max_pct(model, np.sqrt(sq_force / max(1, steps - measure_start)))
+    peak_pct, peak_joint = _max_pct(peak)
+    rms_pct, rms_joint = _max_pct(np.sqrt(sq_force / max(1, steps - measure_start)))
     return {
         "fell": fell,
         "self_col": self_col,
@@ -84,19 +114,19 @@ def run_sweep() -> int:
 
 
 def run_viewer() -> None:
-    """Launch passive MuJoCo viewer running Mode B crouched standing + head bob."""
+    """Launch passive MuJoCo viewer running Mode B stance + keyboard head teleop."""
     import mujoco.viewer
 
-    model = build_model("position")
-    data = reset_standing(model)
-    with mujoco.viewer.launch_passive(model, data) as viewer:
+    hal = SimHAL(build_model("position"))
+    teleop = HeadTeleop({j: hal.joint_limits(j) for j in HEAD_JOINTS})
+    print("Keys: W/S neck | I/K pitch | J/L yaw | U/O roll | M auto/manual | C center")
+    with mujoco.viewer.launch_passive(hal.model, hal.data, key_callback=teleop.on_key) as viewer:
         while viewer.is_running():
             start = time.monotonic()
             with viewer.lock():
-                data.ctrl[:] = standing_ctrl(data.time)
-                mujoco.mj_step(model, data)
+                hal.step(standing_targets(hal.data.time, teleop.head_override()))
             viewer.sync()
-            if (rem := model.opt.timestep - (time.monotonic() - start)) > 0:
+            if (rem := hal.model.opt.timestep - (time.monotonic() - start)) > 0:
                 time.sleep(rem)
 
 
