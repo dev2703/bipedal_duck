@@ -1,116 +1,67 @@
-"""Torque-margin payload sweep for crouched standing."""
+"""Torque-margin payload sweep for crouched standing (CLI over sim.rollout)."""
 
-from typing import NamedTuple
-
-import numpy as np
-
-from sim.duck import RAMP_S, build_model, standing_targets
-from sim.hal import JOINTS, STALL_ARR, SimHAL
+from sim.duck import TRUNK_PAYLOAD_POS, build_model
+from sim.hal import SimHAL
+from sim.rollout import HEAD_BUDGET_G, RolloutResult, budget_ceiling, run_standing_rollout
 
 SKUS = (("Base (Pi0 +0g)", 0), ("Edge (Pi5 +60g)", 60))
 HEAD_STEPS_G = range(0, 301, 50)
-HEAD_BUDGET_G = 100
-FALL_Z = 0.12
-MIN_UP_Z = 0.7
-MAX_PEAK_PCT = 50.0
-MAX_RMS_PCT = 30.0
-PUSH_N = 2.5
-PUSH_DUR_S = 0.15
-PUSH_X_T = 3.0
-PUSH_Y_T = 6.0
+SENSITIVITY_SKU = SKUS[1]
+SENSITIVITY_X = (-0.04, 0.0, 0.04)
+
+__all__ = ["HEAD_BUDGET_G", "HEAD_STEPS_G", "SKUS", "run_rollout", "run_sweep"]
 
 
-class RolloutResult(NamedTuple):
-    """Summary metrics and pass/fail status for a single payload rollout."""
-
-    fell: bool
-    self_col: bool
-    warned: bool
-    peak_pct: float
-    peak_joint: str
-    rms_pct: float
-    rms_joint: str
-    passed: bool
-
-
-def _max_pct(forces: np.ndarray) -> tuple[float, str]:
-    pcts = forces / STALL_ARR * 100.0
-    idx = int(pcts.argmax())
-    return float(pcts[idx]), JOINTS[idx]
-
-
-def run_rollout(trunk_g: int, head_g: int, duration_s: float = 10.0) -> RolloutResult:
-    """Simulate crouched standing with head bob and 2.5N pushes, returning pass metrics."""
-    hal = SimHAL(build_model("position", trunk_g / 1000.0, head_g / 1000.0))
-    dt = hal.model.opt.timestep
-    steps = int(duration_s / dt)
-    measure_start = int(RAMP_S / dt)
-
-    peak = np.zeros(len(JOINTS))
-    sq_force = np.zeros(len(JOINTS))
-    fell = False
-    self_col = False
-
-    for k in range(steps):
-        t = hal.data.time
-        push = (
-            PUSH_N if PUSH_X_T <= t < PUSH_X_T + PUSH_DUR_S else 0.0,
-            PUSH_N if PUSH_Y_T <= t < PUSH_Y_T + PUSH_DUR_S else 0.0,
-        )
-        obs = hal.step(standing_targets(t), push)
-        fell = fell or obs.root_z < FALL_Z or obs.trunk_up_z < MIN_UP_Z
-        self_col = self_col or hal.has_self_collision()
-        if k >= measure_start:
-            force = np.abs(obs.torque)
-            peak = np.maximum(peak, force)
-            sq_force += force * force
-
-    peak_pct, peak_joint = _max_pct(peak)
-    rms_pct, rms_joint = _max_pct(np.sqrt(sq_force / max(1, steps - measure_start)))
-    warned = int(hal.data.warning.number.sum()) > 0
-    passed = (
-        (not fell)
-        and (not self_col)
-        and (not warned)
-        and peak_pct < MAX_PEAK_PCT
-        and rms_pct < MAX_RMS_PCT
+def run_rollout(
+    trunk_g: int,
+    head_g: int,
+    duration_s: float = 10.0,
+    *,
+    trunk_payload_pos: tuple[float, float, float] = TRUNK_PAYLOAD_POS,
+) -> RolloutResult:
+    """Build a payload model and run the standing rollout on it."""
+    model = build_model(
+        "position", trunk_g / 1000.0, head_g / 1000.0, trunk_payload_pos=trunk_payload_pos
     )
-    return RolloutResult(
-        fell=fell,
-        self_col=self_col,
-        warned=warned,
-        peak_pct=peak_pct,
-        peak_joint=peak_joint,
-        rms_pct=rms_pct,
-        rms_joint=rms_joint,
-        passed=passed,
+    return run_standing_rollout(SimHAL(model), duration_s)
+
+
+def _row(label: str, head_g: int, res: RolloutResult) -> str:
+    status = "PASS" if res.passed else "FAIL"
+    return (
+        f"{label:16s} head+{head_g:3d}g | fell={str(res.fell):5s} "
+        f"col={str(res.self_col):5s} warn={str(res.warned):5s} "
+        f"peak={res.peak_pct:4.1f}% ({res.peak_joint:15s}) "
+        f"rms={res.rms_pct:4.1f}% ({res.rms_joint:15s}) | {status}"
     )
 
 
 def run_sweep() -> int:
-    """Print Base vs. Edge sweep table and return 0 if all steps <= HEAD_BUDGET_G pass."""
+    """Print Base vs. Edge sweep tables; return 0 if all steps <= HEAD_BUDGET_G pass."""
     budget_ok = True
     for sku, trunk_g in SKUS:
-        max_pass: int | None = None
+        results: list[tuple[int, bool]] = []
         for head_g in HEAD_STEPS_G:
             res = run_rollout(trunk_g, head_g)
-            if res.passed:
-                max_pass = head_g
-            elif head_g <= HEAD_BUDGET_G:
+            results.append((head_g, res.passed))
+            if not res.passed and head_g <= HEAD_BUDGET_G:
                 budget_ok = False
-            status = "PASS" if res.passed else "FAIL"
-            print(
-                f"{sku:16s} head+{head_g:3d}g | fell={str(res.fell):5s} "
-                f"col={str(res.self_col):5s} warn={str(res.warned):5s} "
-                f"peak={res.peak_pct:4.1f}% ({res.peak_joint:15s}) "
-                f"rms={res.rms_pct:4.1f}% ({res.rms_joint:15s}) | {status}"
-            )
-        summary = (
-            f"=> {sku}: max passing head payload = +{max_pass}g\n"
-            if max_pass is not None
-            else f"=> {sku}: ALL FAILED\n"
-        )
-        print(summary)
+            print(_row(sku, head_g, res))
+        ceiling = budget_ceiling(results)
+        if ceiling is None:
+            print(f"=> {sku}: ALL FAILED\n")
+        else:
+            print(f"=> {sku}: max passing head payload (all lighter steps pass) = +{ceiling}g\n")
+
+    sku, trunk_g = SENSITIVITY_SKU
+    print(
+        f"Trunk-placement sensitivity ({sku}, head+{HEAD_BUDGET_G}g): "
+        "informational only, does not affect the exit code"
+    )
+    for x in SENSITIVITY_X:
+        pos = (x, TRUNK_PAYLOAD_POS[1], TRUNK_PAYLOAD_POS[2])
+        res = run_rollout(trunk_g, HEAD_BUDGET_G, trunk_payload_pos=pos)
+        print(f"trunk x={x:+.2f} | {_row(sku, HEAD_BUDGET_G, res)}")
     return 0 if budget_ok else 1
 
 
