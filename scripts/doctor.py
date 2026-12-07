@@ -1,5 +1,3 @@
-"""Verify Slice 0 toolchain and MuJoCo scene loading."""
-
 from pathlib import Path
 import shutil
 import sys
@@ -11,13 +9,11 @@ SCENES = (("Mode A (motors)", "scene.xml"), ("Mode B (position)", "scene_positio
 
 
 def find_bin(name: str) -> str | None:
-    """Return executable path on PATH or inside active Python bin dir."""
     venv_bin = Path(sys.executable).parent / name
     return str(venv_bin) if venv_bin.exists() else shutil.which(name)
 
 
 def main() -> int:
-    """Run required/optional tool checks and verify both MuJoCo scenes."""
     ok = True
     for cmd in ("git", "uv", "mjpython"):
         path = find_bin(cmd)
