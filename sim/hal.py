@@ -1,6 +1,9 @@
 """Hardware Abstraction Layer (HAL v0) contract for Open Duck Mini v2."""
 
+import numbers
+from collections.abc import Mapping
 from dataclasses import dataclass
+from math import isfinite
 
 import mujoco
 import numpy as np
@@ -34,6 +37,42 @@ STALL_ARR: np.ndarray = np.array([STALL_NM[j] for j in JOINTS], dtype=float)
 # right_hip_pitch (+Y) and right_antenna mirror left-side axes;
 # roll/yaw use right-handed world axes.
 DEFAULT_SIGNS: dict[str, float] = {"right_hip_pitch": -1.0, "right_antenna": -1.0}
+
+
+def _is_real(value: object) -> bool:
+    """Return True for real numbers, excluding bool and np.bool_."""
+    return isinstance(value, numbers.Real) and not isinstance(value, bool | np.bool_)
+
+
+@dataclass(frozen=True)
+class Calibration:
+    """Validated per-joint sign and offset arrays ordered by JOINTS."""
+
+    signs: np.ndarray
+    offsets: np.ndarray
+
+    @classmethod
+    def from_overrides(
+        cls,
+        signs: Mapping[str, float] | None = None,
+        offsets: Mapping[str, float] | None = None,
+    ) -> "Calibration":
+        """Merge sign overrides onto DEFAULT_SIGNS and validate everything once."""
+        sign_map = {**DEFAULT_SIGNS, **(signs or {})}
+        offset_map = dict(offsets or {})
+        unknown = (sign_map.keys() | offset_map.keys()) - set(JOINTS)
+        if unknown:
+            raise ValueError(f"Unknown joint(s) in calibration: {sorted(unknown)}")
+        bad_signs = {k: v for k, v in sign_map.items() if not _is_real(v) or abs(v) != 1.0}
+        if bad_signs:
+            raise ValueError(f"Calibration signs must be +-1: {bad_signs}")
+        bad_offsets = {k: v for k, v in offset_map.items() if not _is_real(v) or not isfinite(v)}
+        if bad_offsets:
+            raise ValueError(f"Calibration offsets must be finite real numbers: {bad_offsets}")
+        return cls(
+            signs=np.array([sign_map.get(n, 1.0) for n in JOINTS], dtype=float),
+            offsets=np.array([offset_map.get(n, 0.0) for n in JOINTS], dtype=float),
+        )
 
 
 @dataclass(frozen=True)
@@ -78,19 +117,9 @@ class SimHAL:
         self.floor_id = model.body("floor").id
         self.index = {n: i for i, n in enumerate(JOINTS)}
 
-        sign_map = DEFAULT_SIGNS if signs is None else signs
-        offset_map = {} if offsets is None else offsets
-        unknown = (sign_map.keys() | offset_map.keys()) - self.index.keys()
-        if unknown:
-            raise ValueError(f"Unknown joint(s) in calibration: {sorted(unknown)}")
-        bad_signs = {
-            k: v for k, v in sign_map.items() if isinstance(v, bool) or v not in (-1.0, 1.0)
-        }
-        if bad_signs:
-            raise ValueError(f"Calibration signs must be +-1: {bad_signs}")
-
-        self.signs = np.array([sign_map.get(n, 1.0) for n in JOINTS], dtype=float)
-        self.offsets = np.array([offset_map.get(n, 0.0) for n in JOINTS], dtype=float)
+        calibration = Calibration.from_overrides(signs, offsets)
+        self.signs = calibration.signs
+        self.offsets = calibration.offsets
 
     def joint_limits(self, name: str) -> tuple[float, float]:
         """Return logical (min, max) bounds for one joint."""
