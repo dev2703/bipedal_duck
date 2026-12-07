@@ -14,6 +14,7 @@ make test    # run pytest suite
 make lint    # run ruff checks
 make sweep   # run Base vs. Edge head-payload torque sweep
 make pid     # run Mode A P/PD/PID torque standing lab
+make lqr     # run Mode A PID vs. whole-body LQR standing lab
 make stand   # launch live MuJoCo standing viewer (uses mjpython on macOS)
 ```
 

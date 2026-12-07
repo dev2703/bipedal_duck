@@ -4,7 +4,7 @@ ODM_DIR := third_party/open_duck_mini_v2
 ODM_STAMP := $(ODM_DIR)/.sha-$(ODM_SHA)
 VIEWER_PY := $(if $(filter Darwin,$(shell uname -s)),mjpython,python)
 
-.PHONY: assets sync lint doctor sweep pid stand test
+.PHONY: assets sync lint doctor sweep pid lqr stand test
 
 assets: $(ODM_STAMP)
 
@@ -37,6 +37,9 @@ sweep: assets
 
 pid: assets
 	uv run --locked python -m scripts.pid_lab
+
+lqr: assets
+	uv run --locked python -m scripts.lqr_lab
 
 stand: assets
 	uv run --locked $(VIEWER_PY) -m scripts.stand
