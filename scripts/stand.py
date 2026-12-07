@@ -1,7 +1,9 @@
 """Interactive standing MuJoCo viewer with keyboard head teleoperation."""
 
 import time
+
 import mujoco.viewer
+
 from sim.duck import build_model, standing_targets
 from sim.hal import HEAD_JOINTS, SimHAL
 from sim.teleop import KEY_LEGEND, HeadTeleop

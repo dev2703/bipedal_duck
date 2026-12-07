@@ -1,6 +1,7 @@
 """Hardware Abstraction Layer (HAL v0) contract for Open Duck Mini v2."""
 
 from dataclasses import dataclass
+
 import mujoco
 import numpy as np
 
@@ -30,7 +31,8 @@ STALL_NM: dict[str, float] = {
     j: MG90S_STALL_NM if j in ANTENNA_JOINTS else STS3215_STALL_NM for j in JOINTS
 }
 STALL_ARR: np.ndarray = np.array([STALL_NM[j] for j in JOINTS], dtype=float)
-# right_hip_pitch (+Y) and right_antenna mirror left-side axes; roll/yaw use right-handed world axes.
+# right_hip_pitch (+Y) and right_antenna mirror left-side axes;
+# roll/yaw use right-handed world axes.
 DEFAULT_SIGNS: dict[str, float] = {"right_hip_pitch": -1.0, "right_antenna": -1.0}
 
 
@@ -81,7 +83,9 @@ class SimHAL:
         unknown = (sign_map.keys() | offset_map.keys()) - self.index.keys()
         if unknown:
             raise ValueError(f"Unknown joint(s) in calibration: {sorted(unknown)}")
-        bad_signs = {k: v for k, v in sign_map.items() if v not in (-1.0, 1.0)}
+        bad_signs = {
+            k: v for k, v in sign_map.items() if isinstance(v, bool) or v not in (-1.0, 1.0)
+        }
         if bad_signs:
             raise ValueError(f"Calibration signs must be +-1: {bad_signs}")
 
@@ -127,10 +131,13 @@ class SimHAL:
             raw[limited] = np.clip(raw[limited], cr[limited, 0], cr[limited, 1])
         self.data.ctrl[self.act_ids] = raw
 
-    def step(self, targets: dict[str, float], push_xy: tuple[float, float] = (0.0, 0.0)) -> Obs:
-        """Apply targets and trunk XY push force, advance one timestep, and return Obs."""
+    def step(
+        self, targets: dict[str, float], push_xy: tuple[float, float] | None = None
+    ) -> Obs:
+        """Apply targets and optional trunk XY push force, step once, and return Obs."""
         self.apply_targets(targets)
-        self.data.xfrc_applied[self.trunk_id, :2] = push_xy
+        if push_xy is not None:
+            self.data.xfrc_applied[self.trunk_id, :2] = push_xy
         mujoco.mj_step(self.model, self.data)
         return self.read_obs()
 

@@ -1,30 +1,42 @@
 ODM_REPO := https://github.com/apirrone/Open_Duck_Mini.git
 ODM_SHA := b23317a485b3cec7d8417f352478778b3475173c
 ODM_DIR := third_party/open_duck_mini_v2
+ODM_STAMP := $(ODM_DIR)/.sha-$(ODM_SHA)
+VIEWER_PY := $(if $(filter Darwin,$(shell uname -s)),mjpython,python)
 
-.PHONY: assets doctor sweep stand test
+.PHONY: assets sync lint doctor sweep stand test
 
-assets:
-	@if [ ! -f "$(ODM_DIR)/scene.xml" ]; then \
-		tmp=$$(mktemp -d); \
-		trap 'rm -rf "$$tmp"' EXIT; \
-		git -C "$$tmp" init -q; \
-		git -C "$$tmp" fetch -q --depth 1 "$(ODM_REPO)" "$(ODM_SHA)"; \
-		git -C "$$tmp" sparse-checkout set LICENSE mini_bdx/robots/open_duck_mini_v2; \
-		git -C "$$tmp" checkout -q FETCH_HEAD; \
-		mkdir -p "$(ODM_DIR)"; \
-		cp "$$tmp/LICENSE" "$(ODM_DIR)/LICENSE"; \
-		cp "$$tmp/mini_bdx/robots/open_duck_mini_v2/"*.xml "$$tmp/mini_bdx/robots/open_duck_mini_v2/"*.stl "$(ODM_DIR)/"; \
-	fi
+assets: $(ODM_STAMP)
 
-doctor:
-	uv run python -m scripts.test
+$(ODM_STAMP):
+	@set -eu; \
+	tmp=$$(mktemp -d); \
+	trap 'rm -rf "$$tmp"' EXIT; \
+	git -C "$$tmp" init -q; \
+	git -C "$$tmp" remote add origin "$(ODM_REPO)"; \
+	git -C "$$tmp" fetch -q --depth 1 --filter=blob:none origin "$(ODM_SHA)"; \
+	git -C "$$tmp" sparse-checkout set --no-cone /LICENSE '/mini_bdx/robots/open_duck_mini_v2/*.xml' '/mini_bdx/robots/open_duck_mini_v2/*.stl'; \
+	git -C "$$tmp" checkout -q FETCH_HEAD; \
+	rm -rf "$(ODM_DIR)"; \
+	mkdir -p "$(ODM_DIR)"; \
+	cp "$$tmp/LICENSE" "$(ODM_DIR)/LICENSE"; \
+	cp "$$tmp/mini_bdx/robots/open_duck_mini_v2/"*.xml "$$tmp/mini_bdx/robots/open_duck_mini_v2/"*.stl "$(ODM_DIR)/"; \
+	touch "$@"
 
-sweep:
-	uv run python -m scripts.torque_sweep
+sync:
+	uv sync --locked
 
-stand:
-	uv run mjpython -m scripts.stand
+lint:
+	uv run --locked ruff check .
 
-test:
-	uv run pytest
+doctor: assets
+	uv run --locked python -m scripts.doctor
+
+sweep: assets
+	uv run --locked python -m scripts.torque_sweep
+
+stand: assets
+	uv run --locked $(VIEWER_PY) -m scripts.stand
+
+test: assets
+	uv run --locked pytest

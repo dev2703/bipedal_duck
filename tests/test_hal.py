@@ -2,6 +2,7 @@
 
 import mujoco
 import pytest
+
 from sim.duck import SCENE_PATH, build_model, standing_targets
 from sim.hal import HEAD_JOINTS, JOINTS, MG90S_STALL_NM, STS3215_STALL_NM, SimHAL
 from sim.teleop import KEY_CENTER, KEY_DOWN, KEY_LEFT, KEY_RIGHT, KEY_TOGGLE, KEY_UP, HeadTeleop
@@ -33,8 +34,9 @@ def test_rejects_bad_calibration_and_targets(pos_model: mujoco.MjModel) -> None:
     """Verify calibration validation and strict complete/finite target checks."""
     with pytest.raises(ValueError, match="Unknown"):
         SimHAL(pos_model, offsets={"rigth_hip_pitch": 0.1})
-    with pytest.raises(ValueError, match="signs"):
-        SimHAL(pos_model, signs={"head_yaw": 0.5})
+    for bad_sign in (0.5, True):
+        with pytest.raises(ValueError, match="signs"):
+            SimHAL(pos_model, signs={"head_yaw": bad_sign})
 
     hal = SimHAL(pos_model)
     with pytest.raises(ValueError, match="missing="):
@@ -54,17 +56,28 @@ def test_sign_offset_limits_obs_and_self_collision(pos_model: mujoco.MjModel) ->
     full = dict.fromkeys(JOINTS, 0.0)
     hal.apply_targets({**full, "right_hip_pitch": -0.35, "right_antenna": 0.25, "head_yaw": 9.9})
 
-    r_idx, a_idx, y_idx = hal.index["right_hip_pitch"], hal.index["right_antenna"], hal.index["head_yaw"]
+    r_idx = hal.index["right_hip_pitch"]
+    a_idx = hal.index["right_antenna"]
+    y_idx = hal.index["head_yaw"]
     assert hal.data.ctrl[hal.act_ids[r_idx]] == pytest.approx(0.35)
     assert hal.data.ctrl[hal.act_ids[a_idx]] == pytest.approx(-0.25)
     assert hal.data.ctrl[hal.act_ids[y_idx]] == pytest.approx(
         float(hal.model.actuator_ctrlrange[hal.act_ids[y_idx], 1])
     )
-    assert hal.model.actuator_forcerange[hal.act_ids[a_idx]].tolist() == [-MG90S_STALL_NM, MG90S_STALL_NM]
+    assert hal.model.actuator_forcerange[hal.act_ids[a_idx]].tolist() == [
+        -MG90S_STALL_NM,
+        MG90S_STALL_NM,
+    ]
     assert hal.model.actuator_forcerange[hal.act_ids[hal.index["left_knee"]]].tolist() == [
         -STS3215_STALL_NM,
         STS3215_STALL_NM,
     ]
+
+    hal.data.xfrc_applied[hal.trunk_id, :2] = (1.25, -0.75)
+    hal.step(full)
+    assert hal.data.xfrc_applied[hal.trunk_id, :2].tolist() == pytest.approx([1.25, -0.75])
+    hal.step(full, (0.0, 0.0))
+    assert hal.data.xfrc_applied[hal.trunk_id, :2].tolist() == [0.0, 0.0]
 
     targets = standing_targets(0.5, head_override={"head_yaw": 0.2})
     for _ in range(250):
@@ -84,11 +97,15 @@ def test_sign_offset_limits_obs_and_self_collision(pos_model: mujoco.MjModel) ->
 
 
 def test_offset_payload_mass_and_com(pos_model: mujoco.MjModel) -> None:
-    """Verify negative payload rejection, added mass, and forward head CoM shift."""
+    """Verify invalid payload rejection, added mass, and forward head CoM shift."""
     with pytest.raises(ValueError, match=">= 0"):
         build_model("position", trunk_delta_kg=-0.01)
     with pytest.raises(ValueError, match=">= 0"):
         build_model("position", head_delta_kg=-0.01)
+    with pytest.raises(ValueError, match="finite"):
+        build_model("position", trunk_delta_kg=float("nan"))
+    with pytest.raises(ValueError, match="finite"):
+        build_model("position", head_delta_kg=float("inf"))
 
     loaded = build_model("position", trunk_delta_kg=0.06, head_delta_kg=0.10)
     assert loaded.body_mass.sum() == pytest.approx(pos_model.body_mass.sum() + 0.16)
@@ -99,6 +116,18 @@ def test_offset_payload_mass_and_com(pos_model: mujoco.MjModel) -> None:
     h0 = pos_model.body("head_assembly").id
     h1 = loaded.body("head_assembly").id
     assert d1.subtree_com[h1, 0] > d0.subtree_com[h0, 0] + 0.005
+
+
+def test_motor_mode_torque_limits() -> None:
+    """Verify Mode A motor actuators enforce per-actuator ctrlrange and forcerange limits."""
+    motor = build_model("motor")
+    knee_id = motor.actuator("left_knee").id
+    ant_id = motor.actuator("left_antenna").id
+    for aid, stall in ((knee_id, STS3215_STALL_NM), (ant_id, MG90S_STALL_NM)):
+        assert motor.actuator_forcelimited[aid]
+        assert motor.actuator_ctrllimited[aid]
+        assert motor.actuator_forcerange[aid].tolist() == [-stall, stall]
+        assert motor.actuator_ctrlrange[aid].tolist() == [-stall, stall]
 
 
 @pytest.mark.parametrize(

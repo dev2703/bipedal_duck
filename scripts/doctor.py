@@ -1,9 +1,11 @@
 """Verify Slice 0/1 toolchain and compiled Mode A/B MuJoCo models."""
 
-from pathlib import Path
 import shutil
 import sys
+from pathlib import Path
+
 from sim.duck import SCENE_PATH, build_model
+from sim.hal import JOINTS
 
 
 def find_bin(name: str) -> str | None:
@@ -29,10 +31,13 @@ def main() -> int:
 
     for label, mode in (("Mode A (motor)", "motor"), ("Mode B (position)", "position")):
         model = build_model(mode)
+        dims_ok = model.nq == 23 and model.nv == 22 and model.nu == len(JOINTS)
+        status = "[OK]" if dims_ok else f"[FAIL (expected nq=23 nv=22 nu={len(JOINTS)})]"
         print(
             f"[sim] {label}: nq={model.nq} nv={model.nv} nu={model.nu} "
-            f"mass={model.body_mass.sum():.3f}kg"
+            f"mass={model.body_mass.sum():.3f}kg {status}"
         )
+        ok = ok and dims_ok
     return 0 if ok else 1
 
 

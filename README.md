@@ -1,13 +1,30 @@
-## Top View
+# Bipedal Duck
 
-An open source attempt to make hi-wonder or Microduck cheaper. 
-This repo attempts to open source all the PCB schematics, STL files, supporting simulation environment, and initial RL policies to train a small sized whole body control humanoid like policies. 
+An open-source bipedal humanoid education stack targeting an under-$400 Base BOM, built on 14-DOF Open Duck Mini v2 legs/neck plus a clean-room sensory head to teach the control ladder (PID, LQR, impedance/admittance, PPO RL, imitation) across simulation and hardware.
 
-V1 would focus on locomotion or walking like traits of humanoid. 
+V1 focuses on bipedal standing, balance recovery, and locomotion; later slices add CAD (`build123d`), Blender visual shells, KiCad schematics, and dexterous/whole-body control.
 
-Later would be adding dextrous hand manipulation capabilities and supporting whole body control policies.
+## Quickstart
 
-##Commands 
-'''Makefile has been used for easy commands'''
+```bash
+make sync    # install locked Python environment via uv
+make assets  # sparse-fetch Apache-2.0 Open Duck Mini v2 XML/STL assets
+make doctor  # verify toolchain & Mode A/B MuJoCo compilation
+make test    # run pytest suite
+make lint    # run ruff checks
+make sweep   # run Base vs. Edge head-payload torque sweep
+make stand   # launch live MuJoCo standing viewer (uses mjpython on macOS)
+```
 
-Use --Make stand-- to make our bipedal duck stand in MuJoCo sim
+## Head Teleop Keys (`make stand`)
+
+- `Up` / `Down`: `head_pitch`
+- `Left` / `Right`: `head_yaw`
+- `6` / `7`: `neck_pitch`
+- `8` / `9`: `head_roll`
+- `,`: center head
+- `.`: toggle automatic / manual head control
+
+## Licensing
+
+Code and MuJoCo wrappers are licensed under Apache-2.0 ([LICENSE](LICENSE)). Third-party asset provenance and Apache-2.0 notice live in [NOTICE](NOTICE). Zero CC BY-NC-SA meshes or PCBs are included.

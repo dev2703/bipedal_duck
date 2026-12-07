@@ -1,6 +1,7 @@
 """Thread-safe keyboard teleop controller for Open Duck Mini v2 head joints."""
 
 import threading
+
 from sim.hal import HEAD_JOINTS
 
 KEY_UP = 265

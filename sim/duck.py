@@ -3,7 +3,9 @@
 import math
 from pathlib import Path
 from typing import Literal
+
 import mujoco
+
 from sim.hal import JOINTS, STALL_NM
 
 SCENE_PATH = Path(__file__).resolve().parents[1] / "third_party/open_duck_mini_v2/scene.xml"
@@ -52,8 +54,12 @@ def build_model(
     """Compile a Mode A (motor) or Mode B (position) MjModel with optional payload deltas."""
     if mode not in ("motor", "position"):
         raise ValueError(f"Unsupported mode: {mode}")
-    if trunk_delta_kg < 0 or head_delta_kg < 0:
-        raise ValueError("Payload deltas must be >= 0")
+    if (
+        not (math.isfinite(trunk_delta_kg) and math.isfinite(head_delta_kg))
+        or trunk_delta_kg < 0
+        or head_delta_kg < 0
+    ):
+        raise ValueError("Payload deltas must be finite and >= 0")
     spec = mujoco.MjSpec.from_file(str(SCENE_PATH))
     payloads = {
         "trunk_assembly": ("trunk_payload", trunk_delta_kg, TRUNK_PAYLOAD_POS, TRUNK_PAYLOAD_DIMS),
@@ -66,15 +72,18 @@ def build_model(
             name, mass_kg, pos, dims = cfg
             if mass_kg > 0:
                 _add_payload(body, name, mass_kg, pos, dims)
-    if mode == "position":
-        for act in spec.actuators:
-            stall = STALL_NM[act.name]
+    for act in spec.actuators:
+        stall = STALL_NM[act.name]
+        act.forcelimited = True
+        act.forcerange = [-stall, stall]
+        if mode == "position":
             act.inheritrange = 1.0
-            act.forcelimited = True
-            act.forcerange = [-stall, stall]
             act.biastype = mujoco.mjtBias.mjBIAS_AFFINE
             act.gainprm[0] = kp
             act.biasprm[:3] = [0.0, -kp, -kv]
+        else:
+            act.ctrllimited = True
+            act.ctrlrange = [-stall, stall]
     return spec.compile()
 
 
