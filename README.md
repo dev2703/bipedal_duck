@@ -6,3 +6,8 @@ This repo attempts to open source all the PCB schematics, STL files, supporting 
 V1 would focus on locomotion or walking like traits of humanoid. 
 
 Later would be adding dextrous hand manipulation capabilities and supporting whole body control policies.
+
+##Commands 
+'''Makefile has been used for easy commands'''
+
+Use --Make stand-- to make our bipedal duck stand in MuJoCo sim
