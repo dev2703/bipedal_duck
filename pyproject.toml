@@ -13,6 +13,15 @@ dev = [
     "pytest>=8,<10",
     "ruff>=0.9",
 ]
+cad = [
+    "build123d>=0.14,<0.15",
+    "trimesh>=4",
+    "rtree>=1.2",
+]
+rl = [
+    "onnx>=1.16",
+    "onnxruntime>=1.19",
+]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
@@ -26,4 +35,4 @@ target-version = "py311"
 select = ["E", "F", "I", "UP", "B"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["sim", "scripts", "electronics", "firmware", "studio"]
+known-first-party = ["sim", "scripts", "electronics", "firmware", "studio", "cad", "blender", "rl"]
