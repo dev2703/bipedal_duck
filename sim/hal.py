@@ -37,6 +37,7 @@ _JOINT_SET: frozenset[str] = frozenset(JOINTS)
 HEAD_JOINTS: tuple[str, ...] = ("neck_pitch", "head_pitch", "head_yaw", "head_roll")
 ANTENNA_JOINTS: frozenset[str] = frozenset({"left_antenna", "right_antenna"})
 STS3215_STALL_NM = 1.86
+STS3215_MAX_VEL_RAD_S = 5.2  # est. ~50 rpm no-load at 7.4V; pending Slice 4 SysID
 MG90S_STALL_NM = 0.20
 STALL_NM: dict[str, float] = {
     j: MG90S_STALL_NM if j in ANTENNA_JOINTS else STS3215_STALL_NM for j in JOINTS
@@ -172,11 +173,19 @@ class SimHAL:
         a, b = (raw - self.offsets[i]) * self.signs[i]
         return float(min(a, b)), float(max(a, b))
 
+    def read_qpos(self) -> np.ndarray:
+        """Read logical-space joint positions ordered by JOINTS."""
+        return (self.data.qpos[self.qpos_adr] - self.offsets) * self.signs
+
+    def set_qpos(self, qpos: np.ndarray) -> None:
+        """Write logical-space joint positions (JOINTS order) into data.qpos."""
+        self.data.qpos[self.qpos_adr] = np.asarray(qpos, dtype=float) * self.signs + self.offsets
+
     def read_obs(self) -> Obs:
         """Read logical-space state ordered by JOINTS."""
         return Obs(
             t=float(self.data.time),
-            qpos=(self.data.qpos[self.qpos_adr] - self.offsets) * self.signs,
+            qpos=self.read_qpos(),
             qvel=self.data.qvel[self.dof_adr] * self.signs,
             torque=self.data.actuator_force[self.act_ids] * self.signs,
             root_z=float(self.data.xpos[self.base_id, 2]),

@@ -54,10 +54,16 @@ class RolloutResult(NamedTuple):
     passed: bool
 
 
-def _max_pct(forces: np.ndarray) -> tuple[float, str]:
+def max_pct(forces: np.ndarray) -> tuple[float, str]:
+    """Return peak (percent_of_stall, joint_name) across JOINTS."""
     pcts = forces / STALL_ARR * 100.0
     idx = int(pcts.argmax())
     return float(pcts[idx]), JOINTS[idx]
+
+
+def has_fallen(obs: Obs) -> bool:
+    """Return True if trunk height or uprightness violates standing thresholds."""
+    return obs.root_z < FALL_Z or obs.trunk_up_z < MIN_UP_Z
 
 
 def _push_at(t: float, pushes: Sequence[Push]) -> tuple[float, float]:
@@ -112,7 +118,7 @@ def run_standing_rollout(
             if controller is None or hal.mode == "position"
             else hal.step_torque(cmd, push)
         )
-        fell = fell or obs.root_z < FALL_Z or obs.trunk_up_z < MIN_UP_Z
+        fell = fell or has_fallen(obs)
         self_col = self_col or hal.has_self_collision()
         if k >= measure_start:
             force = np.abs(obs.torque)
@@ -122,8 +128,8 @@ def run_standing_rollout(
             sq_err += float(np.dot(err, err))
 
     n_meas = max(1, steps - measure_start)
-    peak_pct, peak_joint = _max_pct(peak)
-    rms_pct, rms_joint = _max_pct(np.sqrt(sq_force / n_meas))
+    peak_pct, peak_joint = max_pct(peak)
+    rms_pct, rms_joint = max_pct(np.sqrt(sq_force / n_meas))
     err_rms = float(np.sqrt(sq_err / (n_meas * len(JOINTS))))
     warned = bool(hal.sim_warnings())
     passed = (

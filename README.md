@@ -7,16 +7,17 @@ V1 focuses on bipedal standing, balance recovery, and locomotion; later slices a
 ## Quickstart
 
 ```bash
-make sync    # install locked Python environment via uv
-make assets  # sparse-fetch Apache-2.0 Open Duck Mini v2 XML/STL assets
-make doctor  # verify toolchain & Mode A/B MuJoCo compilation
-make test    # run pytest suite
-make lint    # run ruff checks
-make sweep   # run Base vs. Edge head-payload torque sweep
-make pid     # run Mode A P/PD/PID torque standing lab
-make lqr     # run Mode A PID vs. whole-body LQR standing lab
+make sync        # install locked Python environment via uv
+make assets      # sparse-fetch Apache-2.0 Open Duck Mini v2 XML/STL assets
+make doctor      # verify toolchain & Mode A/B MuJoCo compilation
+make test        # run pytest suite
+make lint        # run ruff checks
+make sweep       # run Base vs. Edge head-payload torque sweep
+make pid         # run Mode A P/PD/PID torque standing lab
+make lqr         # run Mode A PID vs. whole-body LQR standing lab
 make compliance  # run Mode A impedance vs. Mode B admittance lab + honesty table
-make stand   # launch live MuJoCo standing viewer (uses mjpython on macOS)
+make gait        # run clean-room reference gait inspection + open-loop Mode B probe
+make stand       # launch live MuJoCo standing viewer (uses mjpython on macOS)
 ```
 
 ## Head Teleop Keys (`make stand`)
