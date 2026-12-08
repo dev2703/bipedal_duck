@@ -34,7 +34,11 @@ def _row(label: str, head_g: int, res: RolloutResult) -> str:
         f"peak={res.peak_pct:4.1f}% ({res.peak_joint:15s}) "
         f"rms={res.rms_pct:4.1f}% ({res.rms_joint:15s}) | {status}"
     )
-
+  
+def run_rollout(trunk_g: int, head_g: int, duration_s: float = 10.0) -> RolloutResult:
+    """Simulate Mode B crouched standing with head bob and 2.5N pushes."""
+    hal = SimHAL(build_model("position", trunk_g / 1000.0, head_g / 1000.0))
+    return run_standing_rollout(hal, duration_s=duration_s)
 
 def run_sweep() -> int:
     """Print Base vs. Edge sweep tables; return 0 if all steps <= HEAD_BUDGET_G pass."""
