@@ -63,8 +63,9 @@ def run_standing_rollout(
     hal: SimHAL,
     controller: TorqueController | None = None,
     duration_s: float = 10.0,
+    push_n: float = PUSH_N,
 ) -> RolloutResult:
-    """Run crouched standing + 2.5N X/Y pushes via Mode B targets or Mode A controller."""
+    """Run crouched standing + X/Y trunk pushes via Mode B targets or Mode A controller."""
     obs = hal.read_obs()
     dt = hal.model.opt.timestep
     steps = int(duration_s / dt)
@@ -84,11 +85,11 @@ def run_standing_rollout(
     self_col = False
 
     for k in range(steps):
-        t = hal.data.time
+        t = obs.t
         targets = standing_targets(t)
         push = (
-            PUSH_N if PUSH_X_T <= t < PUSH_X_T + PUSH_DUR_S else 0.0,
-            PUSH_N if PUSH_Y_T <= t < PUSH_Y_T + PUSH_DUR_S else 0.0,
+            push_n if PUSH_X_T <= t < PUSH_X_T + PUSH_DUR_S else 0.0,
+            push_n if PUSH_Y_T <= t < PUSH_Y_T + PUSH_DUR_S else 0.0,
         )
         obs = (
             hal.step(targets, push)
