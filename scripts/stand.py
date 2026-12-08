@@ -16,7 +16,7 @@ def main() -> None:
     hal = SimHAL(build_model("position"))
     teleop = HeadTeleop({j: hal.joint_limits(j) for j in HEAD_JOINTS})
     print(KEY_LEGEND)
-    dt = hal.model.opt.timestep
+    obs = hal.read_obs()
     with mujoco.viewer.launch_passive(hal.model, hal.data, key_callback=teleop.on_key) as viewer:
         last = time.monotonic()
         acc = 0.0
@@ -25,9 +25,9 @@ def main() -> None:
             acc += min(now - last, 0.05)
             last = now
             with viewer.lock():
-                while acc >= dt:
-                    hal.step(standing_targets(hal.data.time, teleop.head_override()))
-                    acc -= dt
+                while acc >= hal.dt:
+                    obs = hal.step(standing_targets(obs.t, teleop.head_override()))
+                    acc -= hal.dt
             viewer.sync()
             if (rem := FRAME_DT - (time.monotonic() - now)) > 0:
                 time.sleep(rem)

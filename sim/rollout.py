@@ -1,11 +1,12 @@
-"""Shared standing push-recovery rollout evaluator for Mode A and Mode B."""
 
+from collections.abc import Sequence
 from collections.abc import Callable
 from typing import NamedTuple
 
 import numpy as np
 
 from sim.duck import RAMP_S, standing_targets
+from sim.hal import JOINTS, STALL_ARR, SimHAL
 from sim.hal import JOINTS, STALL_ARR, Obs, SimHAL, pack_joints
 
 HEAD_BUDGET_G = 100
@@ -18,6 +19,23 @@ PUSH_DUR_S = 0.15
 PUSH_X_T = 3.0
 PUSH_Y_T = 6.0
 
+
+class Push(NamedTuple):
+    """A constant trunk force active for start_s <= t < start_s + duration_s."""
+
+    start_s: float
+    duration_s: float
+    force_xy: tuple[float, float]
+
+
+DEFAULT_PUSHES: tuple[Push, ...] = (
+    Push(PUSH_X_T, PUSH_DUR_S, (PUSH_N, 0.0)),
+    Push(PUSH_Y_T, PUSH_DUR_S, (0.0, PUSH_N)),
+)
+
+
+class RolloutResult(NamedTuple):
+    """Summary metrics and pass/fail status for a single payload rollout."""
 TorqueController = Callable[[dict[str, float], Obs, float], dict[str, float]]
 
 
@@ -54,6 +72,13 @@ def run_standing_rollout(
 
     peak = np.zeros(len(JOINTS))
     sq_force = np.zeros(len(JOINTS))
+    fell = False
+    self_col = False
+
+    obs = hal.read_obs()
+    for k in range(steps):
+        t = obs.t
+        obs = hal.step(standing_targets(t), _push_at(t, pushes))
     sq_err = 0.0
     fell = False
     self_col = False

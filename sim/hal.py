@@ -1,7 +1,17 @@
-"""Hardware Abstraction Layer (HAL v0) contract for Open Duck Mini v2."""
+"""Hardware Abstraction Layer (HAL v0) contract for Open Duck Mini v2.
 
+Controllers consume `Obs` (logical joint space, ordered by JOINTS) and drive the robot via
+`step` / `apply_targets`, timing themselves with `Obs.t` and `dt`. Anything MuJoCo-specific
+(`model`, `data`, `has_self_collision`, `sim_warnings`, push forces) is sim-only: a hardware
+adapter for real servos need not provide it.
+"""
+
+import numbers
+from collections.abc import Mapping
 from dataclasses import dataclass
+from math import isfinite
 from typing import Literal
+
 
 import mujoco
 import numpy as np
@@ -38,6 +48,40 @@ STALL_ARR: np.ndarray = np.array([STALL_NM[j] for j in JOINTS], dtype=float)
 DEFAULT_SIGNS: dict[str, float] = {"right_hip_pitch": -1.0, "right_antenna": -1.0}
 
 
+def _is_real(value: object) -> bool:
+    """Return True for real numbers, excluding bool and np.bool_."""
+    return isinstance(value, numbers.Real) and not isinstance(value, bool | np.bool_)
+
+
+@dataclass(frozen=True)
+class Calibration:
+    """Validated per-joint sign and offset arrays ordered by JOINTS."""
+
+    signs: np.ndarray
+    offsets: np.ndarray
+
+    @classmethod
+    def from_overrides(
+        cls,
+        signs: Mapping[str, float] | None = None,
+        offsets: Mapping[str, float] | None = None,
+    ) -> "Calibration":
+        """Merge sign overrides onto DEFAULT_SIGNS and validate everything once."""
+        sign_map = {**DEFAULT_SIGNS, **(signs or {})}
+        offset_map = dict(offsets or {})
+        unknown = (sign_map.keys() | offset_map.keys()) - set(JOINTS)
+        if unknown:
+            raise ValueError(f"Unknown joint(s) in calibration: {sorted(unknown)}")
+        bad_signs = {k: v for k, v in sign_map.items() if not _is_real(v) or abs(v) != 1.0}
+        if bad_signs:
+            raise ValueError(f"Calibration signs must be +-1: {bad_signs}")
+        bad_offsets = {k: v for k, v in offset_map.items() if not _is_real(v) or not isfinite(v)}
+        if bad_offsets:
+            raise ValueError(f"Calibration offsets must be finite real numbers: {bad_offsets}")
+        return cls(
+            signs=np.array([sign_map.get(n, 1.0) for n in JOINTS], dtype=float),
+            offsets=np.array([offset_map.get(n, 0.0) for n in JOINTS], dtype=float),
+        )
 def pack_joints(values: dict[str, float], label: str = "Targets") -> np.ndarray:
     """Validate full finite 16-joint dict and pack into a JOINTS-ordered float array."""
     if values.keys() != _JOINT_SET:
@@ -63,7 +107,12 @@ class Obs:
 
 
 class SimHAL:
-    """Name-based MuJoCo backend enforcing joint ordering, signs, offsets, and limits."""
+    """Name-based MuJoCo backend enforcing joint ordering, signs, offsets, and limits.
+
+    Portable contract: `JOINTS`, `Obs`, `dt`, `joint_limits`, `read_obs`, `apply_targets`,
+    `step`. Sim-only extras: `model`/`data` (viewer, tooling), `has_self_collision`,
+    `sim_warnings`, and the `push_xy` argument of `step`.
+    """
 
     def __init__(
         self,
@@ -101,19 +150,14 @@ class SimHAL:
         self.floor_id = model.body("floor").id
         self.index = {n: i for i, n in enumerate(JOINTS)}
 
-        sign_map = DEFAULT_SIGNS if signs is None else signs
-        offset_map = {} if offsets is None else offsets
-        unknown = (sign_map.keys() | offset_map.keys()) - self.index.keys()
-        if unknown:
-            raise ValueError(f"Unknown joint(s) in calibration: {sorted(unknown)}")
-        bad_signs = {
-            k: v for k, v in sign_map.items() if isinstance(v, bool) or v not in (-1.0, 1.0)
-        }
-        if bad_signs:
-            raise ValueError(f"Calibration signs must be +-1: {bad_signs}")
+        calibration = Calibration.from_overrides(signs, offsets)
+        self.signs = calibration.signs
+        self.offsets = calibration.offsets
 
-        self.signs = np.array([sign_map.get(n, 1.0) for n in JOINTS], dtype=float)
-        self.offsets = np.array([offset_map.get(n, 0.0) for n in JOINTS], dtype=float)
+    @property
+    def dt(self) -> float:
+        """Control/physics step in seconds (one `step` advances `Obs.t` by this)."""
+        return float(self.model.opt.timestep)
 
     def joint_limits(self, name: str) -> tuple[float, float]:
         """Return logical (min, max) position bounds for one joint."""
@@ -183,3 +227,14 @@ class SimHAL:
             return False
         bodies = self.model.geom_bodyid[self.data.contact.geom]
         return bool((bodies != self.floor_id).all(axis=1).any())
+
+    def sim_warnings(self) -> dict[str, int]:
+        """Return nonzero MuJoCo warning counts keyed by name (e.g. "BADQPOS"); {} if clean.
+
+        Sim-only diagnostic: a hardware HAL would report its own faults instead.
+        """
+        return {
+            w.name.removeprefix("mjWARN_"): int(self.data.warning[w.value].number)
+            for w in mujoco.mjtWarning.__members__.values()
+            if w != mujoco.mjtWarning.mjNWARNING and self.data.warning[w.value].number
+        }
