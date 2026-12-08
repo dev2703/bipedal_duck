@@ -3,3 +3,5 @@ from `apirrone/Open_Duck_Mini` at commit `b23317a485b3cec7d8417f352478778b347517
 under the Apache License 2.0 (see `third_party/open_duck_mini_v2/LICENSE`).
 
 Zero CC BY-NC-SA hardware meshes or PCBs are included in this repository.
+
+Clean-room KiCad schematics, netlists, and BOMs in `electronics/kicad/` are licensed under CERN-OHL-P-2.0 (see `electronics/kicad/LICENSE`).

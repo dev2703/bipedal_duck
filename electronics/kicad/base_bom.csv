@@ -1,0 +1,23 @@
+Reference,Value,Quantity,Description,Footprint,SKU
+D_FAULT,RED_LED,1,Fault Status Indicator LED,LED_SMD:LED_0603_1608Metric,base
+F_MAIN,20A_FUSE,1,Main Battery Protection Fuse,Fuse:Fuse_Blade_Mini_10.9x3.6mm,base
+J_ANT_L,MG90S_L,1,Left Antenna MG90S Servo Header,Connector_PinHeader_2.54mm:PinHeader_1x03_P2.54mm_Vertical,base
+J_ANT_R,MG90S_R,1,Right Antenna MG90S Servo Header,Connector_PinHeader_2.54mm:PinHeader_1x03_P2.54mm_Vertical,base
+J_BATT,XT60_2S_LIPO,1,2S LiPo XT60 Battery Input,Connector_AMASS:AMASS_XT60-M_1x02_P7.20mm_Vertical,base
+J_FOOT_L,FOOT_SW_L,1,Left Foot Contact Switch Header,Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical,base
+J_FOOT_R,FOOT_SW_R,1,Right Foot Contact Switch Header,Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical,base
+J_SBC,RPi_Zero_2W_HEADER,1,Host Single-Board Computer Interface Header,Connector_PinHeader_2.54mm:PinHeader_2x20_P2.54mm_Vertical,base
+J_STS_BUS,STS3215_BUS_14X,1,14x STS3215 Half-Duplex Serial Bus Header,Connector_PinHeader_2.54mm:PinHeader_1x03_P2.54mm_Vertical,base
+R1_SDA,4.7k,1,I2C SDA External Pull-Up to 3V3_PICO,Resistor_SMD:R_0603_1608Metric,base
+R2_SCL,4.7k,1,I2C SCL External Pull-Up to 3V3_PICO,Resistor_SMD:R_0603_1608Metric,base
+R3_FOOT_L,10k,1,Left Foot Switch E9 External Pull-Up to 3V3_PICO,Resistor_SMD:R_0603_1608Metric,base
+R4_FOOT_R,10k,1,Right Foot Switch E9 External Pull-Up to 3V3_PICO,Resistor_SMD:R_0603_1608Metric,base
+R5_ESTOP_PU,10k,1,E-Stop Sense E9 External Pull-Up to 3V3_PICO,Resistor_SMD:R_0603_1608Metric,base
+R6_LED,330,1,Fault LED Current-Limiting Resistor,Resistor_SMD:R_0603_1608Metric,base
+SW_ESTOP,ESTOP_LATCH_20A_DC,1,Hardware Latching E-Stop Switch (2S Servo Rail Only),Switch_Toggle:SW_SPST_PanelMount,base
+SW_ESTOP_AUX,ESTOP_AUX_SENSE,1,E-Stop Read-Only Auxiliary Contact to Pico 2,Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical,base
+U_ANT_BEC,5V_3A_ANT_BEC,1,Post-E-Stop 5V Antenna Servo BEC,Module:BEC_5V_3A,base
+U_BNO085,BNO085_IMU,1,BNO085 9-DoF IMU Breakout,Module:BNO085_Breakout,base
+U_PICO2,RPi_Pico_2_RP2350,1,Raspberry Pi Pico 2 (RP2350) Sensor & Antenna Coprocessor,Module:RPi_Pico_2,base
+U_SBC_BUCK,5V_2.5A_BUCK,1,Pre-E-Stop 5V SBC Buck Converter,Module:Buck_5V_Module,base
+U_USBTTL,USB_TTL_STS3215,1,SBC USB-TTL Half-Duplex STS3215 Adapter (Never Pico 2),Module:USB_TTL_HalfDuplex,base

@@ -17,6 +17,7 @@ make pid         # run Mode A P/PD/PID torque standing lab
 make lqr         # run Mode A PID vs. whole-body LQR standing lab
 make compliance  # run Mode A impedance vs. Mode B admittance lab + honesty table
 make gait        # run clean-room reference gait inspection + open-loop Mode B probe
+make electronics # run Slice 4 power budget, KiCad ERC, and Pico 2 firmware checks
 make stand       # launch live MuJoCo standing viewer (uses mjpython on macOS)
 ```
 
@@ -31,4 +32,4 @@ make stand       # launch live MuJoCo standing viewer (uses mjpython on macOS)
 
 ## Licensing
 
-Code and MuJoCo wrappers are licensed under Apache-2.0 ([LICENSE](LICENSE)). Third-party asset provenance and Apache-2.0 notice live in [NOTICE](NOTICE). Zero CC BY-NC-SA meshes or PCBs are included.
+Code and MuJoCo wrappers are licensed under Apache-2.0 ([LICENSE](LICENSE)). Clean-room KiCad schematics and netlists under `electronics/kicad/` are licensed under CERN-OHL-P-2.0 ([electronics/kicad/LICENSE](electronics/kicad/LICENSE)). Third-party asset provenance and Apache-2.0 notice live in [NOTICE](NOTICE). Zero CC BY-NC-SA meshes or PCBs are included.

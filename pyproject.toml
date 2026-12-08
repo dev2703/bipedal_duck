@@ -26,4 +26,4 @@ target-version = "py311"
 select = ["E", "F", "I", "UP", "B"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["sim", "scripts"]
+known-first-party = ["sim", "scripts", "electronics", "firmware"]

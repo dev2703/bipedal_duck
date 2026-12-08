@@ -1,0 +1,27 @@
+Reference,Value,Quantity,Description,Footprint,SKU
+C_HOLDUP_1,3300uF_16V,1,Edge 2S Buck Input Holdup Capacitor 1,Capacitor_THT:CP_Radial_D12.5mm_P5.00mm,edge
+C_HOLDUP_2,3300uF_16V,1,Edge 2S Buck Input Holdup Capacitor 2,Capacitor_THT:CP_Radial_D12.5mm_P5.00mm,edge
+D_FAULT,RED_LED,1,Fault Status Indicator LED,LED_SMD:LED_0603_1608Metric,edge
+D_SBC_OR,SK84_SCHOTTKY_40V_8A,1,Edge SBC Holdup Reverse-Isolation ORing Schottky Diode,Diode_SMD:D_SMC,edge
+F_MAIN,25A_FUSE,1,Main Battery Protection Fuse,Fuse:Fuse_Blade_Mini_10.9x3.6mm,edge
+F_SBC,6A_FUSE,1,Edge Pre-E-Stop SBC Buck & Holdup Protection Fuse,Fuse:Fuse_Blade_Mini_10.9x3.6mm,edge
+J_ANT_L,MG90S_L,1,Left Antenna MG90S Servo Header,Connector_PinHeader_2.54mm:PinHeader_1x03_P2.54mm_Vertical,edge
+J_ANT_R,MG90S_R,1,Right Antenna MG90S Servo Header,Connector_PinHeader_2.54mm:PinHeader_1x03_P2.54mm_Vertical,edge
+J_BATT,XT60_2S_LIPO,1,2S LiPo XT60 Battery Input,Connector_AMASS:AMASS_XT60-M_1x02_P7.20mm_Vertical,edge
+J_FOOT_L,FOOT_SW_L,1,Left Foot Contact Switch Header,Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical,edge
+J_FOOT_R,FOOT_SW_R,1,Right Foot Contact Switch Header,Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical,edge
+J_SBC,RPi5_4GB_HEADER,1,Host Single-Board Computer Interface Header,Connector_PinHeader_2.54mm:PinHeader_2x20_P2.54mm_Vertical,edge
+J_STS_BUS,STS3215_BUS_14X,1,14x STS3215 Half-Duplex Serial Bus Header,Connector_PinHeader_2.54mm:PinHeader_1x03_P2.54mm_Vertical,edge
+R1_SDA,4.7k,1,I2C SDA External Pull-Up to 3V3_PICO,Resistor_SMD:R_0603_1608Metric,edge
+R2_SCL,4.7k,1,I2C SCL External Pull-Up to 3V3_PICO,Resistor_SMD:R_0603_1608Metric,edge
+R3_FOOT_L,10k,1,Left Foot Switch E9 External Pull-Up to 3V3_PICO,Resistor_SMD:R_0603_1608Metric,edge
+R4_FOOT_R,10k,1,Right Foot Switch E9 External Pull-Up to 3V3_PICO,Resistor_SMD:R_0603_1608Metric,edge
+R5_ESTOP_PU,10k,1,E-Stop Sense E9 External Pull-Up to 3V3_PICO,Resistor_SMD:R_0603_1608Metric,edge
+R6_LED,330,1,Fault LED Current-Limiting Resistor,Resistor_SMD:R_0603_1608Metric,edge
+SW_ESTOP,ESTOP_LATCH_20A_DC,1,Hardware Latching E-Stop Switch (2S Servo Rail Only),Switch_Toggle:SW_SPST_PanelMount,edge
+SW_ESTOP_AUX,ESTOP_AUX_SENSE,1,E-Stop Read-Only Auxiliary Contact to Pico 2,Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical,edge
+U_ANT_BEC,5V_3A_ANT_BEC,1,Post-E-Stop 5V Antenna Servo BEC,Module:BEC_5V_3A,edge
+U_BNO085,BNO085_IMU,1,BNO085 9-DoF IMU Breakout,Module:BNO085_Breakout,edge
+U_PICO2,RPi_Pico_2_RP2350,1,Raspberry Pi Pico 2 (RP2350) Sensor & Antenna Coprocessor,Module:RPi_Pico_2,edge
+U_SBC_BUCK,5V_5A_BUCK,1,Pre-E-Stop 5V SBC Buck Converter,Module:Buck_5V_Module,edge
+U_USBTTL,USB_TTL_STS3215,1,SBC USB-TTL Half-Duplex STS3215 Adapter (Never Pico 2),Module:USB_TTL_HalfDuplex,edge
