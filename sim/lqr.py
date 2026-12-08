@@ -1,6 +1,7 @@
 """Whole-body CoM-Jacobian LQR standing balance controller for Mode A motors."""
 
 from collections.abc import Callable
+from typing import Literal
 
 import mujoco
 import numpy as np
@@ -74,22 +75,58 @@ def solve_dare(
     raise ValueError("DARE solver did not converge")
 
 
+def ramp_factor(t: float) -> float:
+    """Linearly ramp from 0.0 to 1.0 over [0, RAMP_S]."""
+    return min(1.0, max(0.0, t) / RAMP_S)
+
+
+def foot_mid(data: mujoco.MjData, lf_id: int, rf_id: int) -> np.ndarray:
+    """Return the XY midpoint between the left and right feet."""
+    return 0.5 * (data.xpos[lf_id, :2] + data.xpos[rf_id, :2])
+
+
+def com_balance_jacobian(
+    model: mujoco.MjModel, data: mujoco.MjData, base_id: int, lf_id: int, rf_id: int
+) -> np.ndarray:
+    """Return the 2 x nv XY CoM Jacobian relative to the foot midpoint."""
+    nv = model.nv
+    jac_com, jac_lf, jac_rf = np.zeros((3, nv)), np.zeros((3, nv)), np.zeros((3, nv))
+    mujoco.mj_jacSubtreeCom(model, data, jac_com, base_id)
+    mujoco.mj_jacBody(model, data, jac_lf, None, lf_id)
+    mujoco.mj_jacBody(model, data, jac_rf, None, rf_id)
+    return jac_com[:2] - 0.5 * (jac_lf[:2] + jac_rf[:2])
+
+
+def settle(
+    model: mujoco.MjModel, expected_mode: Literal["motor", "position"] | None = None
+) -> SimHAL:
+    """Return a SimHAL held at the crouched equilibrium (zero velocity) after SETTLE_S."""
+    if expected_mode not in (None, "motor", "position"):
+        raise ValueError(f"Unsupported expected_mode: {expected_mode!r}")
+    eq = SimHAL(model)
+    if expected_mode is not None and eq.mode != expected_mode:
+        label = "A (motor)" if expected_mode == "motor" else "B (position)"
+        raise ValueError(f"Requires Mode {label} model, got {eq.mode!r}")
+    dt = eq.dt
+    obs = eq.read_obs()
+    static_tgt = standing_targets(1.0, head_override=dict.fromkeys(HEAD_JOINTS, 0.0))
+    if eq.mode == "motor":
+        pid = JointPID(15.0, 15.0, 0.6)
+        for _ in range(int(SETTLE_S / dt)):
+            obs = eq.step_torque(pid(static_tgt, obs, dt))
+    else:
+        for _ in range(int(SETTLE_S / dt)):
+            obs = eq.step(static_tgt)
+    eq.data.qvel[:] = 0.0
+    mujoco.mj_forward(model, eq.data)
+    return eq
+
+
 class StandingLQR:
     """Foot-relative CoM-Jacobian LQR linearized around crouched equilibrium."""
 
     def __init__(self, model: mujoco.MjModel) -> None:
-        eq = SimHAL(model)
-        if eq.mode != "motor":
-            raise ValueError("StandingLQR requires Mode A motor model")
-        dt = model.opt.timestep
-        pid = JointPID(15.0, 15.0, 0.6)
-        obs = eq.read_obs()
-        static_tgt = standing_targets(1.0, head_override=dict.fromkeys(HEAD_JOINTS, 0.0))
-        for _ in range(int(SETTLE_S / dt)):
-            obs = eq.step_torque(pid(static_tgt, obs, dt))
-
-        eq.data.qvel[:] = 0.0
-        mujoco.mj_forward(model, eq.data)
+        eq = settle(model, expected_mode="motor")
         self.model = model
         self.qpos0 = eq.data.qpos.copy()
         self.ctrl0 = eq.data.ctrl.copy()
@@ -97,7 +134,7 @@ class StandingLQR:
         self.rf_id = model.body("right_foot").id
         self.base_qpos = int(model.jnt_qposadr[model.body_jntadr[eq.base_id]])
         base_dof = int(model.jnt_dofadr[model.body_jntadr[eq.base_id]])
-        foot_mid0 = 0.5 * (eq.data.xpos[self.lf_id, :2] + eq.data.xpos[self.rf_id, :2])
+        foot_mid0 = foot_mid(eq.data, self.lf_id, self.rf_id)
         self.base_xy_rel0 = self.qpos0[self.base_qpos : self.base_qpos + 2] - foot_mid0
 
         nv, nu = model.nv, model.nu
@@ -105,11 +142,7 @@ class StandingLQR:
         b_mat = np.zeros((2 * nv, nu))
         mujoco.mjd_transitionFD(model, eq.data, FD_EPS, True, a_mat, b_mat, None, None)
 
-        jac_com, jac_lf, jac_rf = np.zeros((3, nv)), np.zeros((3, nv)), np.zeros((3, nv))
-        mujoco.mj_jacSubtreeCom(model, eq.data, jac_com, eq.base_id)
-        mujoco.mj_jacBody(model, eq.data, jac_lf, None, self.lf_id)
-        mujoco.mj_jacBody(model, eq.data, jac_rf, None, self.rf_id)
-        jac_bal = jac_com[:2] - 0.5 * (jac_lf[:2] + jac_rf[:2])
+        jac_bal = com_balance_jacobian(model, eq.data, eq.base_id, self.lf_id, self.rf_id)
 
         w_pos, w_vel = np.zeros(nv), np.zeros(nv)
         w_pos[base_dof + 2] = W_BASE_Z
@@ -138,10 +171,10 @@ class StandingLQR:
         if hal.model is not self.model:
             raise ValueError("SimHAL model does not match StandingLQR model")
         q_des = pack_joints(targets)
-        ramp = min(1.0, max(0.0, t) / RAMP_S)
-        foot_mid = 0.5 * (hal.data.xpos[self.lf_id, :2] + hal.data.xpos[self.rf_id, :2])
+        ramp = ramp_factor(t)
+        mid = foot_mid(hal.data, self.lf_id, self.rf_id)
         qpos_ref = self.qpos0.copy()
-        qpos_ref[self.base_qpos : self.base_qpos + 2] = foot_mid + self.base_xy_rel0
+        qpos_ref[self.base_qpos : self.base_qpos + 2] = mid + self.base_xy_rel0
         qpos_ref[self.base_qpos + 2] = INIT_Z + (self.qpos0[self.base_qpos + 2] - INIT_Z) * ramp
         qpos_ref[hal.qpos_adr] = q_des * hal.signs + hal.offsets
 
