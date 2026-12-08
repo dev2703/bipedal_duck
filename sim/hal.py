@@ -12,7 +12,6 @@ from dataclasses import dataclass
 from math import isfinite
 from typing import Literal
 
-
 import mujoco
 import numpy as np
 
@@ -82,6 +81,8 @@ class Calibration:
             signs=np.array([sign_map.get(n, 1.0) for n in JOINTS], dtype=float),
             offsets=np.array([offset_map.get(n, 0.0) for n in JOINTS], dtype=float),
         )
+
+
 def pack_joints(values: dict[str, float], label: str = "Targets") -> np.ndarray:
     """Validate full finite 16-joint dict and pack into a JOINTS-ordered float array."""
     if values.keys() != _JOINT_SET:
@@ -110,8 +111,8 @@ class SimHAL:
     """Name-based MuJoCo backend enforcing joint ordering, signs, offsets, and limits.
 
     Portable contract: `JOINTS`, `Obs`, `dt`, `joint_limits`, `read_obs`, `apply_targets`,
-    `step`. Sim-only extras: `model`/`data` (viewer, tooling), `has_self_collision`,
-    `sim_warnings`, and the `push_xy` argument of `step`.
+    `step`, `apply_torques`, `step_torque`. Sim-only extras: `model`/`data` (viewer, tooling),
+    `has_self_collision`, `sim_warnings`, and the `push_xy` argument of `step`/`step_torque`.
     """
 
     def __init__(

@@ -7,7 +7,7 @@ from sim.duck import build_model
 from sim.hal import JOINTS, SimHAL
 from sim.lqr import STRONG_PUSH_N, StandingLQR, solve_dare
 from sim.pid import JointPID
-from sim.rollout import HEAD_BUDGET_G, run_standing_rollout
+from sim.rollout import HEAD_BUDGET_G, default_pushes, run_standing_rollout
 
 
 def test_solve_dare_accuracy_and_validation() -> None:
@@ -60,9 +60,11 @@ def test_standing_lqr_guards_and_performance() -> None:
         assert lqr_res.rms_pct < pid_res.rms_pct
 
     pid_strong = run_standing_rollout(
-        SimHAL(m_0), JointPID(15.0, 15.0, 0.6), push_n=STRONG_PUSH_N
+        SimHAL(m_0), JointPID(15.0, 15.0, 0.6), pushes=default_pushes(STRONG_PUSH_N)
     )
     hal_strong = SimHAL(m_0)
-    lqr_strong = run_standing_rollout(hal_strong, lqr_0.bind(hal_strong), push_n=STRONG_PUSH_N)
+    lqr_strong = run_standing_rollout(
+        hal_strong, lqr_0.bind(hal_strong), pushes=default_pushes(STRONG_PUSH_N)
+    )
     assert not pid_strong.passed and pid_strong.fell
     assert lqr_strong.passed and not lqr_strong.fell

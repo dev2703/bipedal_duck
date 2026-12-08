@@ -1,12 +1,11 @@
+"""Standing rollout evaluator through the HAL contract, with pass/fail torque thresholds."""
 
-from collections.abc import Sequence
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from typing import NamedTuple
 
 import numpy as np
 
 from sim.duck import RAMP_S, standing_targets
-from sim.hal import JOINTS, STALL_ARR, SimHAL
 from sim.hal import JOINTS, STALL_ARR, Obs, SimHAL, pack_joints
 
 HEAD_BUDGET_G = 100
@@ -19,6 +18,8 @@ PUSH_DUR_S = 0.15
 PUSH_X_T = 3.0
 PUSH_Y_T = 6.0
 
+Controller = Callable[[dict[str, float], Obs, float], dict[str, float]]
+
 
 class Push(NamedTuple):
     """A constant trunk force active for start_s <= t < start_s + duration_s."""
@@ -28,15 +29,15 @@ class Push(NamedTuple):
     force_xy: tuple[float, float]
 
 
-DEFAULT_PUSHES: tuple[Push, ...] = (
-    Push(PUSH_X_T, PUSH_DUR_S, (PUSH_N, 0.0)),
-    Push(PUSH_Y_T, PUSH_DUR_S, (0.0, PUSH_N)),
-)
+def default_pushes(push_n: float = PUSH_N) -> tuple[Push, ...]:
+    """Return the standard X then Y trunk push schedule of magnitude push_n."""
+    return (
+        Push(PUSH_X_T, PUSH_DUR_S, (push_n, 0.0)),
+        Push(PUSH_Y_T, PUSH_DUR_S, (0.0, push_n)),
+    )
 
 
-class RolloutResult(NamedTuple):
-    """Summary metrics and pass/fail status for a single payload rollout."""
-TorqueController = Callable[[dict[str, float], Obs, float], dict[str, float]]
+DEFAULT_PUSHES: tuple[Push, ...] = default_pushes()
 
 
 class RolloutResult(NamedTuple):
@@ -59,42 +60,57 @@ def _max_pct(forces: np.ndarray) -> tuple[float, str]:
     return float(pcts[idx]), JOINTS[idx]
 
 
+def _push_at(t: float, pushes: Sequence[Push]) -> tuple[float, float]:
+    """Sum of forces of all pushes active at time t; (0.0, 0.0) when none."""
+    fx = fy = 0.0
+    for p in pushes:
+        if p.start_s <= t < p.start_s + p.duration_s:
+            fx += p.force_xy[0]
+            fy += p.force_xy[1]
+    return fx, fy
+
+
+def budget_ceiling(results: Sequence[tuple[int, bool]]) -> int | None:
+    """Largest payload (g) that passed along with every lighter step; None if none qualify.
+
+    `results` is (payload_g, passed) pairs; they are evaluated in ascending payload order.
+    """
+    ceiling: int | None = None
+    for grams, passed in sorted(results):
+        if not passed:
+            break
+        ceiling = grams
+    return ceiling
+
+
 def run_standing_rollout(
     hal: SimHAL,
-    controller: TorqueController | None = None,
+    controller: Controller | None = None,
+    *,
     duration_s: float = 10.0,
-    push_n: float = PUSH_N,
+    pushes: Sequence[Push] = DEFAULT_PUSHES,
 ) -> RolloutResult:
-    """Run crouched standing + X/Y trunk pushes via Mode B targets or Mode A controller."""
-    obs = hal.read_obs()
-    dt = hal.model.opt.timestep
+    """Run crouched standing + scheduled pushes via Mode B targets or Mode A/B controller."""
+    dt = hal.dt
     steps = int(duration_s / dt)
     measure_start = int(RAMP_S / dt)
 
     peak = np.zeros(len(JOINTS))
     sq_force = np.zeros(len(JOINTS))
+    sq_err = 0.0
     fell = False
     self_col = False
 
     obs = hal.read_obs()
     for k in range(steps):
         t = obs.t
-        obs = hal.step(standing_targets(t), _push_at(t, pushes))
-    sq_err = 0.0
-    fell = False
-    self_col = False
-
-    for k in range(steps):
-        t = obs.t
         targets = standing_targets(t)
-        push = (
-            push_n if PUSH_X_T <= t < PUSH_X_T + PUSH_DUR_S else 0.0,
-            push_n if PUSH_Y_T <= t < PUSH_Y_T + PUSH_DUR_S else 0.0,
-        )
+        push = _push_at(t, pushes)
+        cmd = targets if controller is None else controller(targets, obs, dt)
         obs = (
-            hal.step(targets, push)
-            if controller is None
-            else hal.step_torque(controller(targets, obs, dt), push)
+            hal.step(cmd, push)
+            if controller is None or hal.mode == "position"
+            else hal.step_torque(cmd, push)
         )
         fell = fell or obs.root_z < FALL_Z or obs.trunk_up_z < MIN_UP_Z
         self_col = self_col or hal.has_self_collision()
@@ -109,7 +125,7 @@ def run_standing_rollout(
     peak_pct, peak_joint = _max_pct(peak)
     rms_pct, rms_joint = _max_pct(np.sqrt(sq_force / n_meas))
     err_rms = float(np.sqrt(sq_err / (n_meas * len(JOINTS))))
-    warned = int(hal.data.warning.number.sum()) > 0
+    warned = bool(hal.sim_warnings())
     passed = (
         (not fell)
         and (not self_col)

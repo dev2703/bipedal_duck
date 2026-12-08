@@ -4,7 +4,7 @@ from sim.duck import build_model
 from sim.hal import SimHAL
 from sim.lqr import STRONG_PUSH_N, StandingLQR
 from sim.pid import JointPID
-from sim.rollout import HEAD_BUDGET_G, PUSH_N, run_standing_rollout
+from sim.rollout import HEAD_BUDGET_G, PUSH_N, default_pushes, run_standing_rollout
 
 SCENARIOS: tuple[tuple[int, float, bool], ...] = (
     (0, PUSH_N, True),
@@ -30,7 +30,7 @@ def run_lab() -> int:
         for label, policy, must_pass in controllers:
             hal = SimHAL(model)
             ctrl = policy.bind(hal) if isinstance(policy, StandingLQR) else policy
-            res = run_standing_rollout(hal, ctrl, push_n=push_n)
+            res = run_standing_rollout(hal, ctrl, pushes=default_pushes(push_n))
             if must_pass and not res.passed:
                 ok = False
             status = "PASS" if res.passed else "FAIL"
