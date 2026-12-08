@@ -1,6 +1,7 @@
 """Shared dual-mode MuJoCo loader and standing controller for Open Duck Mini v2."""
 
 import math
+from collections.abc import Callable
 from pathlib import Path
 from typing import Literal
 
@@ -69,7 +70,7 @@ def _add_payload(
         child.inertia = np.diag(inertia_local).tolist()
 
 
-def _zero_pose_rotations(spec: mujoco.MjSpec, names: list[str]) -> dict[str, np.ndarray]:
+def zero_pose_rotations(spec: mujoco.MjSpec, names: list[str]) -> dict[str, np.ndarray]:
     """World rotation matrices of the named bodies at qpos0 (compiles ``spec`` once)."""
     model = spec.compile()
     data = mujoco.MjData(model)
@@ -86,6 +87,7 @@ def build_model(
     *,
     trunk_payload_pos: tuple[float, float, float] = TRUNK_PAYLOAD_POS,
     head_payload_pos: tuple[float, float, float] = HEAD_PAYLOAD_POS,
+    spec_hook: Callable[[mujoco.MjSpec], None] | None = None,
 ) -> mujoco.MjModel:
     """Compile a Mode A (motor) or Mode B (position) MjModel with optional payload deltas.
 
@@ -108,7 +110,7 @@ def build_model(
         "trunk_assembly": ("trunk_payload", trunk_delta_kg, trunk_payload_pos, TRUNK_PAYLOAD_DIMS),
         "head_assembly": ("head_payload", head_delta_kg, head_payload_pos, HEAD_PAYLOAD_DIMS),
     }
-    rots = _zero_pose_rotations(spec, list(payloads)) if trunk_delta_kg or head_delta_kg else {}
+    rots = zero_pose_rotations(spec, list(payloads)) if trunk_delta_kg or head_delta_kg else {}
     for body in spec.bodies:
         if body.name == "base":
             body.pos[2] = INIT_Z
@@ -128,6 +130,8 @@ def build_model(
         else:
             act.ctrllimited = True
             act.ctrlrange = [-stall, stall]
+    if spec_hook is not None:
+        spec_hook(spec)
     return spec.compile()
 
 

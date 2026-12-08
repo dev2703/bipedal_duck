@@ -1,0 +1,174 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Duck Head Studio</title>
+<style>
+  :root { --bg:#f8fafc; --fg:#0f172a; --card:#fff; --line:#cbd5e1; --acc:#2563eb; --bad:#dc2626; --warn:#fef3c7; }
+  @media (prefers-color-scheme: dark) {
+    :root { --bg:#0b1220; --fg:#e2e8f0; --card:#111a2e; --line:#334155; --acc:#60a5fa; --bad:#f87171; --warn:#422006; }
+  }
+  * { box-sizing: border-box; }
+  body { margin:0; padding:16px; background:var(--bg); color:var(--fg); font:14px/1.4 system-ui, sans-serif; }
+  h1 { margin:0 0 8px; font-size:20px; }
+  .banner { background:var(--warn); border:1px solid var(--line); border-left:6px solid var(--bad);
+            padding:8px 12px; margin-bottom:12px; font-weight:600; }
+  .grid { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:12px; }
+  @media (max-width: 800px) { .grid { grid-template-columns:1fr; } }
+  .card { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:12px; }
+  .card h2 { margin:0 0 8px; font-size:14px; text-transform:uppercase; letter-spacing:.04em; }
+  #frame { width:100%; image-rendering:pixelated; background:#000; border-radius:4px; display:block; }
+  button { font:inherit; padding:6px 12px; margin:2px; border:1px solid var(--line); border-radius:6px;
+           background:var(--card); color:var(--fg); cursor:pointer; }
+  button.on { background:var(--acc); color:#fff; border-color:var(--acc); }
+  button.stop { background:var(--bad); color:#fff; border-color:var(--bad); font-weight:700; }
+  .row { display:flex; align-items:center; gap:8px; margin:4px 0; }
+  .row label { width:96px; flex:none; }
+  .row input[type=range] { flex:1; min-width:0; }
+  .row output { width:56px; text-align:right; font-variant-numeric:tabular-nums; }
+  input[type=number] { width:80px; padding:4px; background:var(--bg); color:var(--fg); border:1px solid var(--line); border-radius:4px; }
+  table { border-collapse:collapse; width:100%; font-variant-numeric:tabular-nums; }
+  td { padding:1px 4px; border-bottom:1px solid var(--line); }
+  td:last-child { text-align:right; }
+  #status { min-height:1.4em; }
+  .err { color:var(--bad); }
+  .latched { color:var(--bad); font-weight:700; }
+</style>
+</head>
+<body>
+<h1>Duck Head Studio</h1>
+<div class="banner" role="alert">Software stop only — hardware E-stop cuts the 2S servo rail.</div>
+<div class="grid">
+  <div class="card">
+    <h2>Camera <span id="src"></span></h2>
+    <img id="frame" alt="live head camera or diagram">
+    <div id="status"></div>
+  </div>
+  <div class="card">
+    <h2>Telemetry</h2>
+    <table id="telemetry"></table>
+  </div>
+  <div class="card">
+    <h2>Mode &amp; expression</h2>
+    <div id="modes"></div>
+    <div id="expressions"></div>
+    <div style="margin-top:8px">
+      <button id="pause">Pause</button>
+      <button id="estop" class="stop">E-STOP</button>
+      <button id="reset" hidden>Reset E-stop</button>
+    </div>
+  </div>
+  <div class="card">
+    <h2>Manual head targets (rad)</h2>
+    <div id="sliders"></div>
+    <h2 style="margin-top:12px">Gaze target (m, world)</h2>
+    <div class="row">
+      <label>x <input id="gx" type="number" step="0.05" min="-3" max="3" value="0.5"></label>
+      <label>y <input id="gy" type="number" step="0.05" min="-3" max="3" value="0"></label>
+      <label>z <input id="gz" type="number" step="0.05" min="-3" max="3" value="0.25"></label>
+      <button id="gaze">Set</button>
+    </div>
+  </div>
+</div>
+<script>
+"use strict";
+const MODES = ["expression", "manual", "gaze"];
+const EXPRESSIONS = ["idle", "curious", "happy", "alert", "listening"];
+const HEAD = ["neck_pitch", "head_pitch", "head_yaw", "head_roll"];
+const $ = (id) => document.getElementById(id);
+let state = null;
+let useSvg = false;
+let frameBusy = false;
+
+async function send(cmd) {
+  try {
+    const r = await fetch("/api/command", {
+      method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(cmd)});
+    const body = await r.json();
+    if (!r.ok) throw new Error(body.error || r.statusText);
+    $("status").textContent = ""; $("status").className = "";
+    render(body);
+  } catch (e) {
+    $("status").textContent = "Command rejected: " + e.message; $("status").className = "err";
+  }
+}
+
+function button(parent, label, onClick) {
+  const b = document.createElement("button");
+  b.textContent = label; b.dataset.name = label; b.onclick = onClick;
+  parent.appendChild(b); return b;
+}
+MODES.forEach((m) => button($("modes"), m, () => send({mode: m})));
+EXPRESSIONS.forEach((x) => button($("expressions"), x, () => send({mode: "expression", expression: x})));
+
+let sliderTimer = null;
+HEAD.forEach((j) => {
+  const row = document.createElement("div"); row.className = "row";
+  row.innerHTML = `<label>${j}</label><input type="range" min="-1" max="1" step="0.01" value="0" data-j="${j}"><output>0.00</output>`;
+  const input = row.querySelector("input"), out = row.querySelector("output");
+  input.oninput = () => {
+    out.textContent = (+input.value).toFixed(2);
+    clearTimeout(sliderTimer);  // server clamps to joint limits; qpos in telemetry shows the result
+    sliderTimer = setTimeout(() => send({mode: "manual", head_targets: {[j]: +input.value}}), 80);
+  };
+  $("sliders").appendChild(row);
+});
+
+$("gaze").onclick = () => send({mode: "gaze", gaze_target: [+$("gx").value, +$("gy").value, +$("gz").value]});
+$("pause").onclick = () => send({paused: !(state && state.paused)});
+$("estop").onclick = () => send({estop: true});
+$("reset").onclick = () => send({reset_estop: true});
+
+function render(s) {
+  state = s;
+  document.querySelectorAll("#modes button").forEach((b) => b.classList.toggle("on", b.dataset.name === s.mode));
+  document.querySelectorAll("#expressions button").forEach((b) => b.classList.toggle("on", b.dataset.name === s.expression));
+  $("pause").textContent = s.paused ? "Resume" : "Pause";
+  $("estop").hidden = s.estop_latched;
+  $("reset").hidden = !s.estop_latched;
+  useSvg = !s.camera_available;
+  $("src").textContent = s.camera_available ? "(head_cam)" : "(diagram: no GL camera)";
+  const deg = (r) => (r * 180 / Math.PI).toFixed(1) + "°";
+  const rows = [
+    ["t", s.t.toFixed(2) + " s"], ["E-stop", s.estop_latched ? "LATCHED" : "clear"],
+    ["root z", s.root_z.toFixed(3) + " m"],
+    ["peak torque", s.peak_pct.toFixed(1) + " % stall (limit 50)"],
+    ["rms torque", s.rms_pct.toFixed(1) + " % stall (limit 30)"],
+    ["target xyz", s.target_xyz.map((v) => v.toFixed(2)).join(", ")],
+    ["bearing az / el", deg(s.bearing.az) + " / " + deg(s.bearing.el)],
+    ["audio az", deg(s.bearing.audio_az)],
+    ...Object.entries(s.qpos).filter(([j]) => HEAD.includes(j) || j.endsWith("antenna"))
+      .map(([j, q]) => [j, q.toFixed(3) + " rad"]),
+  ];
+  $("telemetry").innerHTML = rows.map(([k, v]) =>
+    `<tr><td>${k}</td><td class="${v === "LATCHED" ? "latched" : ""}">${v}</td></tr>`).join("");
+}
+
+function refreshFrame() {  // preload then swap, so the image never flickers or shows broken
+  if (frameBusy) return;
+  frameBusy = true;
+  const probe = new Image();
+  const done = () => { frameBusy = false; };
+  probe.onload = () => { $("frame").src = probe.src; done(); };
+  probe.onerror = () => {
+    if (!useSvg) useSvg = true; // PNG failed (503/no frame yet): fall back to the SVG diagram
+    done();
+  };
+  probe.src = (useSvg ? "/api/frame.svg" : "/api/frame.png") + "?t=" + Date.now();
+}
+
+async function poll() {
+  try {
+    const r = await fetch("/api/state", {cache: "no-store"});
+    render(await r.json());
+    refreshFrame();
+  } catch (e) {
+    $("status").textContent = "Connection lost: " + e.message; $("status").className = "err";
+  }
+}
+poll();
+setInterval(poll, 200);
+</script>
+</body>
+</html>

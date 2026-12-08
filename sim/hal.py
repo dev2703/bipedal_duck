@@ -48,7 +48,7 @@ STALL_ARR: np.ndarray = np.array([STALL_NM[j] for j in JOINTS], dtype=float)
 DEFAULT_SIGNS: dict[str, float] = {"right_hip_pitch": -1.0, "right_antenna": -1.0}
 
 
-def _is_real(value: object) -> bool:
+def is_real(value: object) -> bool:
     """Return True for real numbers, excluding bool and np.bool_."""
     return isinstance(value, numbers.Real) and not isinstance(value, bool | np.bool_)
 
@@ -72,10 +72,10 @@ class Calibration:
         unknown = (sign_map.keys() | offset_map.keys()) - set(JOINTS)
         if unknown:
             raise ValueError(f"Unknown joint(s) in calibration: {sorted(unknown)}")
-        bad_signs = {k: v for k, v in sign_map.items() if not _is_real(v) or abs(v) != 1.0}
+        bad_signs = {k: v for k, v in sign_map.items() if not is_real(v) or abs(v) != 1.0}
         if bad_signs:
             raise ValueError(f"Calibration signs must be +-1: {bad_signs}")
-        bad_offsets = {k: v for k, v in offset_map.items() if not _is_real(v) or not isfinite(v)}
+        bad_offsets = {k: v for k, v in offset_map.items() if not is_real(v) or not isfinite(v)}
         if bad_offsets:
             raise ValueError(f"Calibration offsets must be finite real numbers: {bad_offsets}")
         return cls(

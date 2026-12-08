@@ -18,6 +18,8 @@ make lqr         # run Mode A PID vs. whole-body LQR standing lab
 make compliance  # run Mode A impedance vs. Mode B admittance lab + honesty table
 make gait        # run clean-room reference gait inspection + open-loop Mode B probe
 make electronics # run Slice 4 power budget, KiCad ERC, and Pico 2 firmware checks
+make head-act    # run Slice 6 head expression stall gates + ACT gaze lab
+make studio      # launch local stdlib web studio for head expressions/gaze
 make stand       # launch live MuJoCo standing viewer (uses mjpython on macOS)
 ```
 
