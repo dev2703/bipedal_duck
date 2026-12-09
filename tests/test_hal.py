@@ -1,5 +1,7 @@
 """Pytest suite for SimHAL safety guards, HeadTeleop, payloads, and standing targets."""
 
+from pathlib import Path
+
 import mujoco
 import pytest
 
@@ -220,8 +222,11 @@ def test_dt_matches_model_timestep_and_obs_t_advances(pos_model: mujoco.MjModel)
     assert obs.t == pytest.approx(5 * hal.dt)
 
 
-def test_sim_warnings_clean_then_badqpos(pos_model: mujoco.MjModel) -> None:
+def test_sim_warnings_clean_then_badqpos(
+    pos_model: mujoco.MjModel, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     """Verify sim_warnings is {} on a clean rollout and names BADQPOS after NaN qpos."""
+    monkeypatch.chdir(tmp_path)  # MuJoCo writes MUJOCO_LOG.TXT to cwd on the first warning
     hal = SimHAL(pos_model)
     obs = hal.read_obs()
     for _ in range(100):
