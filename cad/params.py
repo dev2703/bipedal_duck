@@ -14,7 +14,7 @@ PLA_DENSITY_KG_M3 = PLA_DENSITY_G_CM3 * 1000.0
 MIN_WALL_MM = 1.6
 MM_TO_M = 0.001
 
-# Trunk interior AABB from scripts/cad_check.py (mm, world zero-pose relative to trunk).
+# Trunk interior AABB (mm, world zero-pose relative to trunk); scripts/cad_check.py gates on it.
 TRUNK_INTERIOR_LO_MM = (-114.0, -50.0, -35.0)
 TRUNK_INTERIOR_HI_MM = (36.0, 50.0, 108.0)
 
@@ -62,7 +62,6 @@ HEAD_MICS_X_MM = 74.0
 HEAD_MICS_Y_MM = 22.0
 HEAD_MICS_Z_MM = 41.2
 HEAD_ANTENNA_X_MM = 68.0
-HEAD_ANTENNA_Y_MM = 48.0
 HEAD_ANTENNA_Z_MM = 31.5
 
 ComponentGroup = Literal[
@@ -119,9 +118,6 @@ class KeepoutBox:
             "center_m": list(self.center_m),
             "size_m": list(self.size_m),
         }
-
-
-BomItem = ComponentSpec
 
 
 def _m(mm: tuple[float, float, float]) -> tuple[float, float, float]:
