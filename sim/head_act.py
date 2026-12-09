@@ -201,8 +201,8 @@ class ChunkPolicy:
         """Fit closed-form ridge regression from 8-dim observations to action chunks."""
         if not demos:
             raise ValueError("demos must not be empty")
-        if chunk_size < 1:
-            raise ValueError(f"chunk_size must be >= 1, got {chunk_size}")
+        if isinstance(chunk_size, bool) or not isinstance(chunk_size, int) or chunk_size < 1:
+            raise ValueError(f"chunk_size must be an int >= 1, got {chunk_size!r}")
         if not math.isfinite(ridge) or ridge < 0.0:
             raise ValueError(f"ridge must be finite and >= 0, got {ridge}")
 
@@ -360,6 +360,8 @@ def export_dataset(demos: Sequence[DemoEpisode], out_dir: str | Path) -> dict[st
 
     for ep_idx, ep in enumerate(demos):
         n = len(ep.obs)
+        if n == 0:
+            raise ValueError(f"episode {ep_idx} is empty")
         obs_list.append(np.asarray(ep.obs, dtype=np.float64))
         act_list.append(np.asarray(ep.actions, dtype=np.float64))
         ep_idx_list.append(np.full(n, ep_idx, dtype=np.int64))
