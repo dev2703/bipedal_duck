@@ -33,6 +33,12 @@ import numpy as np
 import trimesh
 from trimesh.proximity import closest_point, signed_distance
 
+from cad.params import (
+    HEAD_CAM_WORLD_MM,
+    MM_TO_M,
+    TRUNK_INTERIOR_HI_MM,
+    TRUNK_INTERIOR_LO_MM,
+)
 from sim.cad_payload import MASS_PROPS_PATH, PARTS, build_cad_model, load_mass_props
 from sim.duck import build_model
 from sim.hal import SimHAL
@@ -46,13 +52,13 @@ WALL_DECLARED_TOL_MM = 0.05
 MIN_WALL_M = 1.2e-3
 MIN_CLEARANCE_M = 0.5e-3
 HEAD_TARGET_G = 80.0
-HEAD_CAM_M = np.array([0.07, 0.0, 0.02])  # head_assembly zero-pose frame
+HEAD_CAM_M = np.array(HEAD_CAM_WORLD_MM) * MM_TO_M  # head_assembly zero-pose frame
 HEAD_CAM_HALF_FOV_DEG = 30.0
 BOX_GRID_N = 5
 EDGE_ELECTRONICS = ("5v_5a_buck", "holdup_caps_2x3300uF")
 ODM_BODIES = ("trunk_assembly", "head_assembly")
 PRINTED_G_TOL = 0.02
-TRUNK_INTERIOR = np.array([[-0.114, -0.050, -0.035], [0.036, 0.050, 0.108]])
+TRUNK_INTERIOR = np.array([TRUNK_INTERIOR_LO_MM, TRUNK_INTERIOR_HI_MM]) * MM_TO_M
 SPDX = re.compile(r"SPDX-License-Identifier:\s*([A-Za-z0-9.\-+]+)")
 LICENSE_TITLES = {
     "CERN Open Hardware Licence Version 2 - Permissive": "CERN-OHL-P-2.0",
