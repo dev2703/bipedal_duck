@@ -7,9 +7,7 @@ built the sim; HTTP handler threads only read cached state/frames and validate/e
 
 import json
 import math
-import struct
 import threading
-import zlib
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
@@ -28,6 +26,7 @@ from sim.head_ai import (
     set_target,
     target_bearing,
 )
+from sim.png import encode_png
 from sim.rollout import max_pct
 
 MODES: tuple[str, ...] = ("expression", "manual", "gaze")
@@ -38,26 +37,6 @@ INDEX_HTML = Path(__file__).with_name("index.html")
 _COMMAND_KEYS = frozenset(
     {"mode", "expression", "paused", "estop", "reset_estop", "head_targets", "gaze_target"}
 )
-
-
-def encode_png(rgb: np.ndarray) -> bytes:
-    """Encode an (H, W, 3) uint8 array as a PNG with stdlib `zlib` + `struct` only."""
-    img = np.asarray(rgb)
-    if img.dtype != np.uint8 or img.ndim != 3 or img.shape[2] != 3:
-        raise ValueError("encode_png expects an (H, W, 3) uint8 array")
-    h, w, _ = img.shape
-    rows = np.zeros((h, 1 + 3 * w), dtype=np.uint8)  # filter byte 0 (None) per scanline
-    rows[:, 1:] = img.reshape(h, 3 * w)
-
-    def chunk(tag: bytes, body: bytes) -> bytes:
-        return struct.pack(">I", len(body)) + tag + body + struct.pack(">I", zlib.crc32(tag + body))
-
-    return (
-        b"\x89PNG\r\n\x1a\n"
-        + chunk(b"IHDR", struct.pack(">IIBBBBB", w, h, 8, 2, 0, 0, 0))
-        + chunk(b"IDAT", zlib.compress(rows.tobytes(), 6))
-        + chunk(b"IEND", b"")
-    )
 
 
 def _finite(value: object, name: str) -> float:

@@ -17,6 +17,7 @@ make pid         # run Mode A P/PD/PID torque standing lab
 make lqr         # run Mode A PID vs. whole-body LQR standing lab
 make compliance  # run Mode A impedance vs. Mode B admittance lab + honesty table
 make gait        # run clean-room reference gait inspection + open-loop Mode B probe
+make cad         # export clean-room CAD, run 20-gate fit/wall checks, & render hero
 make electronics # run Slice 4 power budget, KiCad ERC, and Pico 2 firmware checks
 make head-act    # run Slice 6 head expression stall gates + ACT gaze lab
 make studio      # launch local stdlib web studio for head expressions/gaze
@@ -34,4 +35,4 @@ make stand       # launch live MuJoCo standing viewer (uses mjpython on macOS)
 
 ## Licensing
 
-Code and MuJoCo wrappers are licensed under Apache-2.0 ([LICENSE](LICENSE)). Clean-room KiCad schematics and netlists under `electronics/kicad/` are licensed under CERN-OHL-P-2.0 ([electronics/kicad/LICENSE](electronics/kicad/LICENSE)). Third-party asset provenance and Apache-2.0 notice live in [NOTICE](NOTICE). Zero CC BY-NC-SA meshes or PCBs are included.
+Code and MuJoCo wrappers are licensed under Apache-2.0 ([LICENSE](LICENSE)). Clean-room KiCad schematics and netlists under `electronics/kicad/` are licensed under CERN-OHL-P-2.0 ([electronics/kicad/LICENSE](electronics/kicad/LICENSE)), parametric CAD outputs under `cad/out/` are licensed under CERN-OHL-P-2.0 ([cad/LICENSE](cad/LICENSE)) while `cad/*.py` is Apache-2.0, and Blender visual assets under `blender/out/` are licensed under CC-BY-4.0 ([blender/LICENSE](blender/LICENSE)) while `blender/shells.py` is Apache-2.0. Third-party asset provenance and Apache-2.0 notice live in [NOTICE](NOTICE). Zero CC BY-NC-SA meshes or PCBs are included.

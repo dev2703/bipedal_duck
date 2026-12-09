@@ -5,3 +5,7 @@ under the Apache License 2.0 (see `third_party/open_duck_mini_v2/LICENSE`).
 Zero CC BY-NC-SA hardware meshes or PCBs are included in this repository.
 
 Clean-room KiCad schematics, netlists, and BOMs in `electronics/kicad/` are licensed under CERN-OHL-P-2.0 (see `electronics/kicad/LICENSE`).
+
+Clean-room parametric CAD outputs (`cad/out/*.stl`, `cad/out/*.step`, `cad/out/mass_props.json`) are licensed under CERN-OHL-P-2.0 (see `cad/LICENSE`); `cad/*.py` generators are licensed under Apache-2.0.
+
+Clean-room Blender visual shell assets and renders (`blender/out/*`) are licensed under CC-BY-4.0 (see `blender/LICENSE`); `blender/shells.py` is licensed under Apache-2.0.

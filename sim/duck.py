@@ -1,7 +1,8 @@
+# SPDX-License-Identifier: Apache-2.0
 """Shared dual-mode MuJoCo loader and standing controller for Open Duck Mini v2."""
 
 import math
-from collections.abc import Callable
+from collections.abc import Callable, Sequence
 from pathlib import Path
 from typing import Literal
 
@@ -9,6 +10,7 @@ import mujoco
 import numpy as np
 
 from sim.hal import JOINTS, STALL_NM
+from sim.inertia import box_inertia, validated_inertia
 
 SCENE_PATH = Path(__file__).resolve().parents[1] / "third_party/open_duck_mini_v2/scene.xml"
 INIT_Z = 0.195
@@ -43,31 +45,31 @@ def _add_payload(
     pos: tuple[float, float, float],
     dims: tuple[float, float, float],
     rot: np.ndarray,
+    inertia: np.ndarray | None = None,
 ) -> None:
-    """Attach an offset box-inertia payload body to an assembly body.
+    """Attach an offset payload body (box inertia, or ``inertia`` if given) to an assembly body.
 
     ``pos`` (offset from the parent origin) and ``dims`` (box extents) are in the WORLD frame at
     the zero pose. ``rot`` is the parent's world rotation there (columns = local axes in world),
     so the local position is ``rot.T @ pos`` and the local inertia is ``rot.T @ I_world @ rot``.
-    Near-integer entries of ``rot`` are snapped (see ``_snap``) to avoid float noise.
+    Near-integer entries of ``rot`` are snapped (see ``_snap``) to avoid float noise. ``inertia``
+    is a validated world-frame 3x3 tensor about the payload CoM that replaces the box inertia.
     """
-    a, b, c = dims
-    inertia_world = np.diag(
-        [
-            mass_kg * (b * b + c * c) / 12.0,
-            mass_kg * (a * a + c * c) / 12.0,
-            mass_kg * (a * a + b * b) / 12.0,
-        ]
-    )
+    inertia_world = box_inertia(mass_kg, dims) if inertia is None else inertia
     inertia_local = rot.T @ inertia_world @ rot
     child = body.add_body(name=name, pos=(rot.T @ np.asarray(pos, dtype=float)).tolist())
+    child.ipos = [0.0, 0.0, 0.0]
     child.mass = mass_kg
-    off_diag = inertia_local - np.diag(np.diag(inertia_local))
-    if np.abs(off_diag).max() > 1e-12 * np.trace(inertia_local):
-        i = inertia_local
-        child.fullinertia = [i[0, 0], i[1, 1], i[2, 2], i[0, 1], i[0, 2], i[1, 2]]
-    else:
-        child.inertia = np.diag(inertia_local).tolist()
+    child.fullinertia = validated_inertia(inertia_local, name)
+
+
+def _payload_inertia(name: str, inertia: object, delta_kg: float) -> np.ndarray:
+    """Return ``inertia`` as a (3, 3) array if ``delta_kg > 0`` and it is a physical tensor."""
+    if delta_kg <= 0:
+        raise ValueError(f"{name} requires a payload delta > 0 kg")
+    mat = np.asarray(inertia, dtype=float)
+    validated_inertia(mat, name)
+    return mat
 
 
 def zero_pose_rotations(spec: mujoco.MjSpec, names: list[str]) -> dict[str, np.ndarray]:
@@ -87,12 +89,16 @@ def build_model(
     *,
     trunk_payload_pos: tuple[float, float, float] = TRUNK_PAYLOAD_POS,
     head_payload_pos: tuple[float, float, float] = HEAD_PAYLOAD_POS,
+    trunk_payload_inertia: np.ndarray | Sequence[Sequence[float]] | None = None,
+    head_payload_inertia: np.ndarray | Sequence[Sequence[float]] | None = None,
     spec_hook: Callable[[mujoco.MjSpec], None] | None = None,
 ) -> mujoco.MjModel:
     """Compile a Mode A (motor) or Mode B (position) MjModel with optional payload deltas.
 
     ``trunk_payload_pos`` / ``head_payload_pos`` place each payload's CoM relative to its parent
     body origin, in the WORLD frame at the zero pose (qpos0). Box extents are world-axis too.
+    ``trunk_payload_inertia`` / ``head_payload_inertia`` (world-frame 3x3 about the payload CoM)
+    replace the box inertia; each needs its delta > 0 and must be a physical inertia tensor.
     """
     if mode not in ("motor", "position"):
         raise ValueError(f"Unsupported mode: {mode}")
@@ -105,6 +111,13 @@ def build_model(
     for pos in (trunk_payload_pos, head_payload_pos):
         if len(pos) != 3 or not all(math.isfinite(v) for v in pos):
             raise ValueError("Payload positions must be 3 finite values")
+    inertias = {
+        name: None if inertia is None else _payload_inertia(arg, inertia, delta)
+        for name, arg, inertia, delta in (
+            ("trunk_assembly", "trunk_payload_inertia", trunk_payload_inertia, trunk_delta_kg),
+            ("head_assembly", "head_payload_inertia", head_payload_inertia, head_delta_kg),
+        )
+    }
     spec = mujoco.MjSpec.from_file(str(SCENE_PATH))
     payloads = {
         "trunk_assembly": ("trunk_payload", trunk_delta_kg, trunk_payload_pos, TRUNK_PAYLOAD_DIMS),
@@ -117,7 +130,7 @@ def build_model(
         elif cfg := payloads.get(body.name):
             name, mass_kg, pos, dims = cfg
             if mass_kg > 0:
-                _add_payload(body, name, mass_kg, pos, dims, rots[body.name])
+                _add_payload(body, name, mass_kg, pos, dims, rots[body.name], inertias[body.name])
     for act in spec.actuators:
         stall = STALL_NM[act.name]
         act.forcelimited = True
