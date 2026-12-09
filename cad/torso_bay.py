@@ -28,8 +28,6 @@ from cad.params import (
     TRAY_Z_BOTTOM_MM,
     WALL_THICK_MM,
     ZERO2W_HOLE_SPAN_XY_MM,
-    KeepoutBox,
-    torso_keepouts,
 )
 
 PARENT_BODY = "trunk_assembly"
@@ -115,8 +113,3 @@ def build_torso_bay(sku: Literal["base", "edge"] = "edge") -> bd.Part:
     if sku not in ("base", "edge"):
         raise ValueError(f"Unsupported torso sku: {sku}")
     return _build_cradle()
-
-
-def keepouts_for(sku: Literal["base", "edge"]) -> list[KeepoutBox]:
-    """Return keep-out boxes for the requested torso SKU."""
-    return torso_keepouts(sku)

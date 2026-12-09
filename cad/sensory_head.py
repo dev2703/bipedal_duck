@@ -21,8 +21,6 @@ from cad.params import (
     HEAD_MICS_Y_MM,
     HEAD_SHELL_WALL_MM,
     HEAD_SPEAKER_CENTER_MM,
-    KeepoutBox,
-    head_keepouts,
 )
 
 PARENT_BODY = "head_assembly"
@@ -142,8 +140,3 @@ def build_sensory_head() -> bd.Part:
         )
 
     return part
-
-
-def keepouts() -> list[KeepoutBox]:
-    """Return keep-out boxes for the sensory head shell."""
-    return head_keepouts()
