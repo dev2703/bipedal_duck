@@ -104,9 +104,8 @@ def budget(sku: str) -> dict[str, Any]:
     rail_summaries: dict[str, dict[str, Any]] = {}
 
     for name, rail in rails.items():
-        r_per_m = copper_roundtrip_ohm_per_m(rail.wire_awg)
-        r_total = r_per_m * rail.wire_len_m
-        v_drop = rail.load_peak_a * r_total
+        r_total = copper_roundtrip_ohm_per_m(rail.wire_awg) * rail.wire_len_m
+        v_drop = wire_drop_v(rail)
         source_min_v = rail.min_v if rail.upstream is None else rails[rail.upstream].min_v
         v_min_loaded = rail.min_v - v_drop
         v_at_source_min_loaded = source_min_v - v_drop

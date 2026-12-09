@@ -39,6 +39,9 @@ class _PinDef(NamedTuple):
     offset_idx: int
 
 
+_TWO_PIN = (_PinDef("1", "passive", "left", 0), _PinDef("2", "passive", "right", 0))
+
+
 class _PartSpec(NamedTuple):
     ref: str
     lib_id: str
@@ -65,9 +68,13 @@ def _snap(val: float) -> float:
     return round(round(val / 2.54) * 2.54, 2)
 
 
+def _half_height(pins_on_side: int) -> float:
+    return max(2.54, _snap(((pins_on_side - 1) * 2.54) / 2.0 + 2.54))
+
+
 def _pin_local_xy(pin: _PinDef, total_on_side: int) -> tuple[float, float, int]:
     """Return (px, py, angle_deg) in KiCad lib_symbol space (Y-up)."""
-    half_h = max(2.54, _snap(((total_on_side - 1) * 2.54) / 2.0 + 2.54))
+    half_h = _half_height(total_on_side)
     y_top = half_h - 2.54
     py = round(y_top - pin.offset_idx * 2.54, 2)
     if pin.side == "left":
@@ -79,7 +86,7 @@ def _symbol_body_half_height(pins: tuple[_PinDef, ...]) -> float:
     left_n = sum(1 for p in pins if p.side == "left")
     right_n = sum(1 for p in pins if p.side == "right")
     max_n = max(1, left_n, right_n)
-    return round(max(2.54, _snap(((max_n - 1) * 2.54) / 2.0 + 2.54)), 2)
+    return _half_height(max_n)
 
 
 _PIN_MODE_TO_ETYPE: dict[str, str] = {
@@ -335,7 +342,7 @@ def _build_parts(sku: str) -> list[_PartSpec]:
             "I2C SDA External Pull-Up to 3V3_PICO",
             317.50,
             132.08,
-            (_PinDef("1", "passive", "left", 0), _PinDef("2", "passive", "right", 0)),
+            _TWO_PIN,
         ),
         _PartSpec(
             "R2_SCL",
@@ -345,7 +352,7 @@ def _build_parts(sku: str) -> list[_PartSpec]:
             "I2C SCL External Pull-Up to 3V3_PICO",
             317.50,
             152.40,
-            (_PinDef("1", "passive", "left", 0), _PinDef("2", "passive", "right", 0)),
+            _TWO_PIN,
         ),
         _PartSpec(
             "R3_FOOT_L",
@@ -355,7 +362,7 @@ def _build_parts(sku: str) -> list[_PartSpec]:
             "Left Foot Switch E9 External Pull-Up to 3V3_PICO",
             317.50,
             172.72,
-            (_PinDef("1", "passive", "left", 0), _PinDef("2", "passive", "right", 0)),
+            _TWO_PIN,
         ),
         _PartSpec(
             "R4_FOOT_R",
@@ -365,7 +372,7 @@ def _build_parts(sku: str) -> list[_PartSpec]:
             "Right Foot Switch E9 External Pull-Up to 3V3_PICO",
             317.50,
             193.04,
-            (_PinDef("1", "passive", "left", 0), _PinDef("2", "passive", "right", 0)),
+            _TWO_PIN,
         ),
         _PartSpec(
             "R5_ESTOP_PU",
@@ -375,7 +382,7 @@ def _build_parts(sku: str) -> list[_PartSpec]:
             "E-Stop Sense E9 External Pull-Up to 3V3_PICO",
             317.50,
             213.36,
-            (_PinDef("1", "passive", "left", 0), _PinDef("2", "passive", "right", 0)),
+            _TWO_PIN,
         ),
         _PartSpec(
             "R6_LED",
@@ -385,7 +392,7 @@ def _build_parts(sku: str) -> list[_PartSpec]:
             "Fault LED Current-Limiting Resistor",
             254.00,
             218.44,
-            (_PinDef("1", "passive", "left", 0), _PinDef("2", "passive", "right", 0)),
+            _TWO_PIN,
         ),
         _PartSpec(
             "D_FAULT",
@@ -410,7 +417,7 @@ def _build_parts(sku: str) -> list[_PartSpec]:
                     "Edge Pre-E-Stop SBC Buck & Holdup Protection Fuse",
                     40.64,
                     127.00,
-                    (_PinDef("1", "passive", "left", 0), _PinDef("2", "passive", "right", 0)),
+                    _TWO_PIN,
                 ),
                 _PartSpec(
                     "D_SBC_OR",
@@ -430,7 +437,7 @@ def _build_parts(sku: str) -> list[_PartSpec]:
                     "Edge 2S Buck Input Holdup Capacitor 1",
                     40.64,
                     81.28,
-                    (_PinDef("1", "passive", "left", 0), _PinDef("2", "passive", "right", 0)),
+                    _TWO_PIN,
                 ),
                 _PartSpec(
                     "C_HOLDUP_2",
@@ -440,7 +447,7 @@ def _build_parts(sku: str) -> list[_PartSpec]:
                     "Edge 2S Buck Input Holdup Capacitor 2",
                     40.64,
                     104.14,
-                    (_PinDef("1", "passive", "left", 0), _PinDef("2", "passive", "right", 0)),
+                    _TWO_PIN,
                 ),
             ]
         )
@@ -685,7 +692,6 @@ def _render_schematic(sku: str, parts: list[_PartSpec], pin_to_net: dict[str, st
 
 
 def _render_netlist(sku: str, parts: list[_PartSpec]) -> str:
-    part_by_ref = {p.ref: p for p in parts}
     pin_etype: dict[str, str] = {}
     for p in parts:
         for pin in p.pins:
@@ -737,7 +743,6 @@ def _render_netlist(sku: str, parts: list[_PartSpec]) -> str:
         for pin_ref in sorted(spec.NETS[sku][net_name]):
             ref, pin_num = pin_ref.split(".", 1)
             etype = pin_etype.get(pin_ref, "passive")
-            _ = part_by_ref.get(ref)
             lines.append(
                 f"      (node (ref {_q(ref)}) (pin {_q(pin_num)}) "
                 f"(pinfunction {_q(pin_num)}) (pintype {_q(etype)}))"
