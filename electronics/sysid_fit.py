@@ -179,6 +179,11 @@ def _load_csv_arrays(csv_source: str | Path) -> dict[str, np.ndarray]:
         raise ValueError(f"Insufficient SysID CSV rows: {len(rows)} < 20")
 
     data = np.asarray(rows, dtype=float)
+    if not np.isfinite(data).all():
+        raise ValueError("SysID CSV contains non-finite (nan/inf) values")
+    bus_col = SYSID_CSV_COLUMNS.index("bus_v")
+    if (data[:, bus_col] <= 0.0).any():
+        raise ValueError("SysID CSV has non-positive bus_v")
     return {col: data[:, idx] for idx, col in enumerate(SYSID_CSV_COLUMNS)}
 
 
@@ -275,6 +280,8 @@ def fit(csv_source: str | Path) -> dict[str, Any]:
         sat_mask = (np.abs(load_raw) >= thresh) & (np.abs(vel) > 0.1)
 
     w_sat = np.abs(vel[sat_mask])
+    if w_sat.size < 5:
+        raise ValueError("no saturated/loaded samples; capture does not excite the servo")
     i_norm = (current_a[sat_mask] - i_0) / (bus_v[sat_mask] / NOMINAL_BUS_V)
 
     # Trim top 5% speeds near asymptotic no-load saturation to preserve linear slope.

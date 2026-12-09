@@ -571,6 +571,31 @@ def test_sysid_fit_rejects_malformed_input(tmp_path: Path) -> None:
         sysid_fit.fit(42)  # type: ignore[arg-type]
 
 
+def test_sysid_fit_rejects_nonfinite_bad_bus_and_idle() -> None:
+    header, *body = sysid_fit.synth({}, seed=0).splitlines()
+
+    def edit(col: int, value: str, rows: range | None = None) -> str:
+        out = list(body)
+        for i in rows or [500]:
+            cells = out[i].split(",")
+            cells[col] = value
+            out[i] = ",".join(cells)
+        return "\n".join([header, *out])
+
+    for bad in ("nan", "inf"):
+        with pytest.raises(ValueError, match="non-finite"):
+            sysid_fit.fit(edit(6, bad))
+    for bus in ("0", "-7.4"):
+        with pytest.raises(ValueError, match="bus_v"):
+            sysid_fit.fit(edit(7, bus))
+    idle = "\n".join(
+        [header, *(f"{i * 0.002},1,0,0,0,0,0.08,7.4,{i * 0.002},{i * 0.002 + 0.016}"
+                   for i in range(100))]
+    )
+    with pytest.raises(ValueError, match="does not excite"):
+        sysid_fit.fit(idle)
+
+
 # -- scripts.electronics_check ------------------------------------------------------
 def test_electronics_check_cli_passes() -> None:
     proc = subprocess.run(
