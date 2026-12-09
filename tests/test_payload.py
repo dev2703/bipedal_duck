@@ -1,9 +1,13 @@
 """Tests for world-frame (zero pose) payload placement in build_model."""
 
+import json
+from pathlib import Path
+
 import mujoco
 import numpy as np
 import pytest
 
+from sim.cad_payload import load_mass_props
 from sim.duck import build_model
 
 MASS = 0.1
@@ -70,3 +74,22 @@ def _quat_to_mat(quat: np.ndarray) -> np.ndarray:
     mat = np.zeros(9)
     mujoco.mju_quat2Mat(mat, quat)
     return mat.reshape(3, 3)
+
+
+FIXTURE = Path(__file__).parent / "fixtures/mass_props.json"
+
+
+@pytest.mark.parametrize("bad", [float("nan"), float("inf"), -1.0, True, "5", None])
+@pytest.mark.parametrize("where", ["bom_mass_g", "printed_g"])
+def test_load_mass_props_rejects_bad_masses(tmp_path: Path, where: str, bad: object) -> None:
+    """NaN/inf/negative/bool/non-numeric BOM mass_g and printed_g raise ValueError."""
+    props = json.loads(FIXTURE.read_text())
+    head = props["parts"]["head"]
+    if where == "printed_g":
+        head["printed_g"] = bad
+    else:
+        head["bom"][0]["mass_g"] = bad
+    path = tmp_path / "mass_props.json"
+    path.write_text(json.dumps(props))
+    with pytest.raises(ValueError, match=r"mass_g|printed_g"):
+        load_mass_props(path)

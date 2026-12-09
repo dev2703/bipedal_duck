@@ -55,6 +55,14 @@ def _positive(value: Any, what: str) -> float:
     return float(value)
 
 
+def _nonneg(value: Any, what: str) -> float:
+    if isinstance(value, bool) or not isinstance(value, int | float) or not math.isfinite(value):
+        raise ValueError(f"{what} must be a finite number")
+    if value < 0:
+        raise ValueError(f"{what} must be >= 0")
+    return float(value)
+
+
 def _check_part(name: str, part: Any) -> None:
     if not isinstance(part, dict):
         raise ValueError(f"parts.{name} must be an object")
@@ -67,8 +75,7 @@ def _check_part(name: str, part: Any) -> None:
     _positive(part["min_wall_mm"], f"parts.{name}.min_wall_mm")
     _vec3(part["com_m"], f"parts.{name}.com_m")
     validated_inertia(part["inertia_kgm2"], f"parts.{name}.inertia_kgm2")
-    if not (isinstance(part["printed_g"], int | float) and part["printed_g"] >= 0):
-        raise ValueError(f"parts.{name}.printed_g must be a number >= 0")
+    _nonneg(part["printed_g"], f"parts.{name}.printed_g")
     for key in ("stl", "step"):
         if not isinstance(part[key], str) or not part[key]:
             raise ValueError(f"parts.{name}.{key} must be a non-empty path string")
@@ -84,7 +91,10 @@ def _check_part(name: str, part: Any) -> None:
     for i, item in enumerate(part["bom"]):
         if not isinstance(item["printed"], bool) or not isinstance(item["group"], str):
             raise ValueError(f"parts.{name}.bom[{i}] needs printed: bool and group: str")
-    bom_kg = sum(item["mass_g"] for item in part["bom"]) / 1000.0
+    bom_g = [
+        _nonneg(it["mass_g"], f"parts.{name}.bom[{i}].mass_g") for i, it in enumerate(part["bom"])
+    ]
+    bom_kg = sum(bom_g) / 1000.0
     if abs(part["mass_kg"] - bom_kg) > MASS_TOL_KG:
         raise ValueError(f"parts.{name}.mass_kg {part['mass_kg']} != BOM sum {bom_kg} kg")
 
