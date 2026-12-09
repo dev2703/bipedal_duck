@@ -70,14 +70,14 @@ def decode(line):
     crc_txt = line[idx + 1 :]
     if len(crc_txt) != 2:
         raise ValueError("bad CRC field length")
-    try:
-        expected = int(crc_txt.decode(), 16)
-    except (ValueError, UnicodeError) as exc:
-        raise ValueError("bad CRC field") from exc
+    crc_txt = crc_txt.decode()
+    for ch in crc_txt:
+        if ch not in "0123456789ABCDEF":
+            raise ValueError("bad CRC field")
     for byte in body:
         if byte < 0x20 or byte > 0x7E:
             raise ValueError("non-printable byte in frame")
-    if crc8(body) != expected:
+    if int(crc_txt, 16) != crc8(body):
         raise ValueError("CRC mismatch")
     parts = body.decode().split(_FIELD_SEP)
     msg_type = parts[0]
