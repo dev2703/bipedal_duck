@@ -18,10 +18,16 @@ def main(argv: list[str] | None = None) -> int:
         "--headless", action="store_true", help="skip the GL camera; serve the SVG diagram only"
     )
     args = parser.parse_args(argv)
+    if not 0 <= args.port <= 65535:
+        parser.error(f"--port must be in 0..65535, got {args.port}")
 
     # The sim (and its GL context) stays on this thread; handlers only read cached state.
     sim = StudioSim(render=not args.headless)
-    server = make_server(sim, HOST, args.port)
+    try:
+        server = make_server(sim, HOST, args.port)
+    except OSError as exc:
+        sim.close()
+        parser.error(f"cannot bind {HOST}:{args.port}: {exc}")
     threading.Thread(target=server.serve_forever, daemon=True).start()
     camera = "camera" if sim.camera_available else "SVG only (no camera)"
     print(f"Studio at http://{HOST}:{server.server_address[1]}/ [{camera}]; Ctrl-C to stop")

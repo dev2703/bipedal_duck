@@ -4,6 +4,7 @@ import http.client
 import json
 import math
 import re
+import socket
 import struct
 import threading
 import urllib.error
@@ -15,9 +16,10 @@ import numpy as np
 import pytest
 
 from scripts.head_act_lab import run_lab
+from scripts.studio import main as studio_main
 from sim.duck import RAMP_S
 from sim.head_ai import EXPRESSIONS, set_target, target_bearing
-from studio.server import MAX_BODY_BYTES, StudioSim, encode_png, make_server
+from studio.server import MAX_BODY_BYTES, REQUEST_TIMEOUT_S, StudioSim, encode_png, make_server
 
 PNG_SIG = b"\x89PNG\r\n\x1a\n"
 BANNER = "Software stop only — hardware E-stop cuts the 2S servo rail."
@@ -327,6 +329,64 @@ def test_oversized_payload_413(studio: tuple[StudioSim, str]) -> None:
     code, err = _post(base, body)
     assert code == 413 and "error" in err
     assert sim.mode == "expression"
+
+
+def test_truncated_body_connection_closed_within_timeout(
+    studio: tuple[StudioSim, str],
+) -> None:
+    _, base = studio
+    host, port = base.removeprefix("http://").split(":")
+    head = b"POST /api/command HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\n"
+    with socket.create_connection((host, int(port)), timeout=REQUEST_TIMEOUT_S + 5) as conn:
+        conn.sendall(head + b"Content-Length: 50\r\n\r\n{}")
+        assert conn.recv(1024) == b""  # server gave up and closed instead of hanging
+
+
+@pytest.mark.parametrize(
+    ("host", "code"),
+    [
+        ("evil.example", 403),
+        ("127.0.0.1.evil.com", 403),
+        ("localhost:abc", 403),
+        ("localhost", 200),
+        ("LOCALHOST:8000", 200),
+        ("127.0.0.1:8000", 200),
+        ("[::1]", 200),
+        ("[::1]:8000", 200),
+    ],
+)
+def test_host_header_allowlist(studio: tuple[StudioSim, str], host: str, code: int) -> None:
+    _, base = studio
+    for method, path, body in (("GET", "/api/state", None), ("POST", "/api/command", b"{}")):
+        conn = http.client.HTTPConnection(*base.removeprefix("http://").split(":"), timeout=10)
+        try:
+            conn.putrequest(method, path, skip_host=True)
+            conn.putheader("Host", host)
+            conn.putheader("Content-Type", "application/json")
+            conn.putheader("Content-Length", str(len(body or b"")))
+            conn.endheaders(body)
+            assert conn.getresponse().status == code
+        finally:
+            conn.close()
+
+
+@pytest.mark.parametrize("port", ["70000", "-5", "65536"])
+def test_studio_cli_rejects_bad_port_before_building_sim(
+    port: str, capsys: pytest.CaptureFixture[str], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("scripts.studio.StudioSim", lambda **_: pytest.fail("sim built"))
+    with pytest.raises(SystemExit) as exc:
+        studio_main(["--headless", "--port", port])
+    assert exc.value.code == 2 and "--port must be in 0..65535" in capsys.readouterr().err
+
+
+def test_studio_cli_closes_sim_when_bind_fails(
+    studio: tuple[StudioSim, str], capsys: pytest.CaptureFixture[str]
+) -> None:
+    taken = int(studio[1].rsplit(":", 1)[1])
+    with pytest.raises(SystemExit) as exc:
+        studio_main(["--headless", "--port", str(taken)])
+    assert exc.value.code == 2 and "cannot bind" in capsys.readouterr().err
 
 
 @pytest.mark.parametrize(

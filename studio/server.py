@@ -7,6 +7,7 @@ built the sim; HTTP handler threads only read cached state/frames and validate/e
 
 import json
 import math
+import re
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
@@ -34,6 +35,8 @@ MAX_BODY_BYTES = 4096
 GAZE_LIMIT_M = 3.0
 TORQUE_WINDOW = 500  # post-ramp physics steps (1 s at dt = 2 ms) for live peak/RMS telemetry
 INDEX_HTML = Path(__file__).with_name("index.html")
+REQUEST_TIMEOUT_S = 5.0  # per-connection socket timeout (a truncated body must not pin a thread)
+_LOCAL_HOST = re.compile(r"(localhost|127\.0\.0\.1|\[::1\])(:\d+)?", re.IGNORECASE)
 _COMMAND_KEYS = frozenset(
     {"mode", "expression", "paused", "estop", "reset_estop", "head_targets", "gaze_target"}
 )
@@ -275,6 +278,18 @@ def make_server(sim: StudioSim, host: str = "127.0.0.1", port: int = 0) -> Threa
     """Build (not start) the HTTP server; `port=0` picks a free port (see `server_address`)."""
 
     class Handler(BaseHTTPRequestHandler):
+        timeout = REQUEST_TIMEOUT_S
+
+        def parse_request(self) -> bool:
+            """Reject non-local Host headers (DNS rebinding) before any route runs."""
+            if not super().parse_request():
+                return False
+            if not _LOCAL_HOST.fullmatch(self.headers.get("Host", "")):
+                self.close_connection = True
+                self._json(403, {"error": "Host must be localhost, 127.0.0.1 or [::1]"})
+                return False
+            return True
+
         def log_message(self, *_args) -> None:
             pass
 
