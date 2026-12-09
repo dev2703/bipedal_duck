@@ -174,10 +174,18 @@ def check_electronics(skus: tuple[str, ...]) -> tuple[list[Violation], list[str]
     for sku in skus:
         budget = power_tree.budget(sku)
         with tempfile.TemporaryDirectory(prefix=f"electronics_check_{sku}_") as tmp:
-            sch = kicad_gen.generate(Path(tmp), sku)["sch"]
+            files = kicad_gen.generate(Path(tmp), sku)
+            sch = files["sch"]
+            stale = [
+                Violation("kicad-stale", f"electronics/kicad/{f.name}",
+                          "differs from kicad_gen.generate output; regenerate and commit")
+                for f in files.values()
+                if not (c := ROOT / "electronics" / "kicad" / f.name).is_file()
+                or c.read_bytes() != f.read_bytes()
+            ]
             erc_viols = list(kicad_gen.erc(sch))
             cli = kicad_gen.kicad_cli_erc(sch)
-        sku_viols = list(power_tree.validate(sku)) + erc_viols + list(cli or [])
+        sku_viols = stale + list(power_tree.validate(sku)) + erc_viols + list(cli or [])
         out.extend(sku_viols)
 
         for rail, r in spec.RAILS[sku].items():
