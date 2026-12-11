@@ -1,0 +1,483 @@
+"""Tests for the frozen RL contract (rl.spec), VecDuckEnv (rl.env), and ONNX export."""
+
+import json
+import math
+
+import mujoco
+import numpy as np
+import pytest
+
+from rl.env import VecDuckEnv
+from rl.policy import NumpyPolicy
+from rl.spec import (
+    ACTION_DIM,
+    ACTION_SCALE,
+    COMMANDS,
+    CROUCH_LEG,
+    GAIT_PERIOD_S,
+    LEG_IDX,
+    LEG_JOINTS,
+    OBS_DIM,
+    apply_residual,
+    build_obs,
+    imu,
+    make_reference_gaits,
+    ref_targets,
+)
+from sim.duck import CROUCH_POSE, build_model
+from sim.hal import ANTENNA_JOINTS, HEAD_JOINTS, JOINTS, SimHAL
+from sim.lqr import settle
+
+# 41-dim obs layout: proj_g | gyro | leg_q - crouch | leg_qd | prev_a | phase(sin, cos) | cmd.
+Q, QD, PREV, PHASE, CMD = slice(6, 16), slice(16, 26), slice(26, 36), slice(36, 38), slice(38, 41)
+FAST = {"payloads_kg": (0.0,)}
+EP_KEYS = set("return length peak_pct rms_pct dist_x fell self_col cmd_vx".split())
+
+
+@pytest.fixture(scope="module")
+def model() -> mujoco.MjModel:
+    return build_model("position")
+
+
+@pytest.fixture
+def hal(model: mujoco.MjModel) -> SimHAL:
+    return SimHAL(model)
+
+
+def _obs(hal: SimHAL, t_rel: float = 0.0, **kw) -> np.ndarray:
+    return build_obs(hal, kw.get("prev_a", np.zeros(ACTION_DIM)), t_rel, kw.get("cmd", (0, 0, 0)))
+
+
+# --- rl.spec ---------------------------------------------------------------------------------
+
+
+def test_contract_dims_and_leg_index() -> None:
+    assert (OBS_DIM, ACTION_DIM) == (41, 10)
+    assert len(LEG_IDX) == len(set(LEG_IDX)) == ACTION_DIM
+    assert LEG_JOINTS == tuple(JOINTS[i] for i in LEG_IDX)
+    non_leg = set(HEAD_JOINTS) | ANTENNA_JOINTS
+    assert not non_leg & set(LEG_JOINTS)
+    assert set(LEG_JOINTS) | non_leg == set(JOINTS)
+    assert all(j.startswith(("left_", "right_")) and "antenna" not in j for j in LEG_JOINTS)
+
+
+def test_imu_upright_at_rest_and_tilted(model: mujoco.MjModel) -> None:
+    eq = settle(model, expected_mode="position")
+    proj_g, gyro = imu(eq)
+    np.testing.assert_allclose(proj_g, (0.0, 0.0, -1.0), atol=0.05)
+    np.testing.assert_allclose(gyro, 0.0, atol=1e-9)
+
+    eq.data.qpos[3:7] = (math.cos(math.pi / 4), math.sin(math.pi / 4), 0.0, 0.0)  # +90 deg about x
+    np.testing.assert_allclose(imu(eq)[0], (0.0, -1.0, 0.0), atol=1e-9)
+
+
+def test_build_obs_layout_and_dtype(hal: SimHAL) -> None:
+    prev_a = np.linspace(-1.0, 1.0, ACTION_DIM)
+    obs = build_obs(hal, prev_a, 0.0, COMMANDS["walk"])
+    assert obs.shape == (OBS_DIM,) and obs.dtype == np.float32
+    np.testing.assert_allclose(obs[PREV], prev_a, atol=1e-6)
+    np.testing.assert_allclose(obs[CMD], COMMANDS["walk"], atol=1e-7)
+    np.testing.assert_allclose(obs[PHASE], (0.0, 1.0), atol=1e-7)
+
+
+def test_build_obs_matches_hal_logical_signs(hal: SimHAL) -> None:
+    rng = np.random.default_rng(3)
+    for name in JOINTS:
+        i = hal.index[name]
+        hal.data.qpos[hal.qpos_adr[i]] = rng.uniform(-0.3, 0.3)
+        hal.data.qvel[hal.dof_adr[i]] = rng.uniform(-2.0, 2.0)
+    mujoco.mj_forward(hal.model, hal.data)
+
+    obs, ref = _obs(hal), hal.read_obs()
+    np.testing.assert_allclose(obs[Q], ref.qpos[list(LEG_IDX)] - CROUCH_LEG, atol=1e-6)
+    np.testing.assert_allclose(obs[QD], ref.qvel[list(LEG_IDX)], atol=1e-6)
+
+    for name, sign in (("right_hip_pitch", -1.0), ("left_hip_pitch", 1.0)):
+        k, i = LEG_JOINTS.index(name), hal.index[name]
+        raw_q, raw_qd = hal.data.qpos[hal.qpos_adr[i]], hal.data.qvel[hal.dof_adr[i]]
+        assert obs[Q][k] == pytest.approx(sign * raw_q - CROUCH_POSE[name], abs=1e-6)
+        assert obs[QD][k] == pytest.approx(sign * raw_qd, abs=1e-6)
+    assert LEG_JOINTS.index("right_hip_pitch") + Q.start == 13
+
+
+def test_build_obs_phase_wraps_at_gait_period(hal: SimHAL) -> None:
+    assert GAIT_PERIOD_S == 0.5
+    np.testing.assert_allclose(_obs(hal, 0.125)[PHASE], (1.0, 0.0), atol=1e-6)
+    np.testing.assert_allclose(_obs(hal, 0.25)[PHASE], (0.0, -1.0), atol=1e-6)
+    for t in (0.0, 0.125, 0.35):
+        np.testing.assert_allclose(_obs(hal, t + 0.5)[PHASE], _obs(hal, t)[PHASE], atol=1e-6)
+        np.testing.assert_allclose(_obs(hal, t + 5.0)[PHASE], _obs(hal, t)[PHASE], atol=1e-5)
+
+
+@pytest.mark.parametrize(
+    ("prev_a", "t_rel", "cmd", "period"),
+    [
+        (np.zeros(ACTION_DIM - 1), 0.0, (0, 0, 0), 0.8),
+        (np.full(ACTION_DIM, np.nan), 0.0, (0, 0, 0), 0.8),
+        (np.zeros(ACTION_DIM, dtype=bool), 0.0, (0, 0, 0), 0.8),
+        (np.zeros(ACTION_DIM), 0.0, (0, 0), 0.8),
+        (np.zeros(ACTION_DIM), 0.0, (0, math.inf, 0), 0.8),
+        (np.zeros(ACTION_DIM), -0.01, (0, 0, 0), 0.8),
+        (np.zeros(ACTION_DIM), math.nan, (0, 0, 0), 0.8),
+        (np.zeros(ACTION_DIM), True, (0, 0, 0), 0.8),
+        (np.zeros(ACTION_DIM), 0.0, (0, 0, 0), 0.0),
+        (np.zeros(ACTION_DIM), 0.0, (0, 0, 0), -0.8),
+    ],
+)
+def test_build_obs_rejects_bad_inputs(hal: SimHAL, prev_a, t_rel, cmd, period) -> None:
+    with pytest.raises(ValueError):
+        build_obs(hal, prev_a, t_rel, cmd, period)
+
+
+def test_ref_targets_commands(model: mujoco.MjModel) -> None:
+    gaits = make_reference_gaits(model)
+    assert COMMANDS == {"stand": (0.0, 0.0, 0.0), "walk": (0.10, 0.0, 0.0)}
+
+    stand = ref_targets(1.23, COMMANDS["stand"], gaits)
+    assert stand == {j: CROUCH_POSE.get(j, 0.0) for j in JOINTS}
+
+    walk_a, walk_b = (ref_targets(t, COMMANDS["walk"], gaits) for t in (0.1, 0.5))
+    assert set(walk_a) >= set(LEG_JOINTS)
+    assert all(math.isfinite(v) for v in walk_a.values())
+    assert any(abs(walk_a[j] - walk_b[j]) > 1e-3 for j in LEG_JOINTS)
+
+    for cmd in ((0.2, 0.0, 0.0), (0.0, 0.1, 0.0), (0.1, 0.0, 0.5)):
+        with pytest.raises(ValueError, match="Unknown command"):
+            ref_targets(0.0, cmd, gaits)
+    with pytest.raises(ValueError, match="walk"):
+        ref_targets(0.0, COMMANDS["walk"], {})
+    with pytest.raises(ValueError):
+        ref_targets(-1.0, COMMANDS["stand"], gaits)
+
+
+def test_apply_residual_clips_scales_legs_and_zeroes_head() -> None:
+    base = {j: 0.3 for j in JOINTS}
+    action = np.array([2.0, -3.0, 0.5, -0.5, 1.0, 0.0, 0.1, -1.0, 7.0, -0.2])
+    out = apply_residual(base, action)
+    assert set(out) == set(JOINTS)
+    for j, a in zip(LEG_JOINTS, np.clip(action, -1.0, 1.0), strict=True):
+        assert out[j] == pytest.approx(0.3 + ACTION_SCALE * a)
+    assert ACTION_SCALE == 0.25
+    assert all(out[j] == 0.0 for j in (*HEAD_JOINTS, *ANTENNA_JOINTS))
+
+
+def test_apply_residual_rejects_missing_and_non_finite() -> None:
+    base = {j: 0.0 for j in LEG_JOINTS}
+    with pytest.raises(ValueError, match="right_knee"):
+        apply_residual({k: v for k, v in base.items() if k != "right_knee"}, np.zeros(ACTION_DIM))
+    with pytest.raises(ValueError):
+        apply_residual({**base, "left_knee": math.nan}, np.zeros(ACTION_DIM))
+    for bad in (np.full(ACTION_DIM, np.nan), np.zeros(ACTION_DIM + 1), np.zeros((1, ACTION_DIM))):
+        with pytest.raises(ValueError):
+            apply_residual(base, bad)
+
+
+# --- rl.env.VecDuckEnv -------------------------------------------------------------------------
+
+
+def _rollout(env: VecDuckEnv, steps: int) -> list:
+    rng = np.random.default_rng(11)
+    out = [env.reset(seed=0)]
+    for _ in range(steps):
+        obs, rew, term, trunc, info = env.step(rng.uniform(-1.0, 1.0, (env.num_envs, ACTION_DIM)))
+        out += [obs, rew, term, trunc, info["final_obs"], info["peak_pct"], info["rms_pct"]]
+        out += [info["vx"], json.dumps(info["episodes"], sort_keys=True)]
+    return out
+
+
+def test_env_seeded_determinism() -> None:
+    kw = {"max_episode_steps": 4, "randomize": True}
+    # Different constructor seeds: reset(seed=0) must fully reseed every worker.
+    with VecDuckEnv(3, seed=0, **kw) as a, VecDuckEnv(3, seed=7, **kw) as b:
+        ra, rb = _rollout(a, 6), _rollout(b, 6)
+        assert not np.array_equal(a.reset(seed=0), a.reset(seed=1))
+    assert len(ra) == len(rb)
+    for x, y in zip(ra, rb, strict=True):
+        if isinstance(x, str):
+            assert x == y
+        else:
+            np.testing.assert_array_equal(x, y)
+
+
+def test_env_shapes_finiteness_and_truncation_schema() -> None:
+    n, horizon = 2, 3
+    with VecDuckEnv(n, seed=1, max_episode_steps=horizon, **FAST) as env:
+        obs = env.reset(seed=1)
+        assert obs.shape == (n, OBS_DIM) and obs.dtype == np.float32
+        for step in range(1, horizon + 1):
+            obs, rew, term, trunc, info = env.step(np.zeros((n, ACTION_DIM)))
+            assert obs.shape == info["final_obs"].shape == (n, OBS_DIM)
+            assert obs.dtype == rew.dtype == np.float32 and rew.shape == (n,)
+            for key in ("final_obs", "peak_pct", "rms_pct", "vx"):
+                assert np.all(np.isfinite(info[key])), key
+            assert np.all(np.isfinite(rew)) and np.all(np.isfinite(obs))
+            assert not term.any()
+            assert isinstance(info["within_torque_gate"], bool)
+            if step < horizon:
+                assert not trunc.any() and info["episodes"] == []
+
+    assert trunc.all() and len(info["episodes"]) == n
+    for ep in info["episodes"]:
+        assert set(ep) == EP_KEYS
+        assert ep["length"] == horizon and not ep["fell"] and not ep["self_col"]
+        assert all(math.isfinite(ep[k]) for k in ("return", "peak_pct", "rms_pct", "dist_x"))
+        assert ep["cmd_vx"] in (COMMANDS["stand"][0], COMMANDS["walk"][0])
+    # Auto-reset: returned obs is a fresh episode (zero prev_a, phase 0); final_obs is terminal.
+    np.testing.assert_array_equal(obs[:, PREV], 0.0)
+    np.testing.assert_allclose(obs[:, PHASE], [[0.0, 1.0]] * n, atol=1e-6)
+    assert not np.array_equal(obs, info["final_obs"])
+
+
+def test_env_termination_on_fall() -> None:
+    with VecDuckEnv(2, seed=0, randomize=False, **FAST) as env:
+        env.reset()
+        w = env._workers[0]
+        w.slots[w.active_payload].hal.data.qpos[3:7] = (0.0, 1.0, 0.0, 0.0)  # upside down
+        obs, _, term, trunc, info = env.step(np.zeros((2, ACTION_DIM)))
+    assert term.tolist() == [True, False] and not trunc.any()
+    (ep,) = info["episodes"]
+    assert set(ep) == EP_KEYS
+    assert ep["fell"] and ep["length"] == 1 and ep["return"] < 0.0
+    np.testing.assert_allclose(obs[0, :3], (0.0, 0.0, -1.0), atol=0.05)  # auto-reset upright
+    assert info["final_obs"][0, 2] > 0.5  # terminal obs saw gravity pointing body-up
+
+
+def _dr_snapshot(env: VecDuckEnv) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
+    w = env._workers[0]
+    slot = w.slots[w.active_payload]
+    ids = slot.hal.act_ids
+    m = slot.model
+    return (
+        m.geom_friction.copy(),
+        m.actuator_gainprm[ids, 0].copy(),
+        m.actuator_biasprm[ids, 1].copy(),
+    )
+
+
+def test_env_domain_randomization_toggles() -> None:
+    with VecDuckEnv(1, seed=0, randomize=True, **FAST) as env:
+        ctx = env._workers[0].slots[0.0].ctx
+        snaps = [(env.reset(), _dr_snapshot(env))[1] for _ in range(4)]
+    fric_scales = {round(float(f[0, 0] / ctx.base_friction[0, 0]), 9) for f, _, _ in snaps}
+    kp_scales = {round(float(g[0] / ctx.base_gainprm0[0]), 9) for _, g, _ in snaps}
+    assert len(fric_scales) == len(kp_scales) == 4
+    assert all(0.8 <= s <= 1.2 for s in fric_scales) and all(0.9 <= s <= 1.1 for s in kp_scales)
+    for _, gain, bias in snaps:  # kp and position bias scale together, so the PD stays consistent
+        np.testing.assert_allclose(bias / gain, ctx.base_biasprm1 / ctx.base_gainprm0)
+
+    with VecDuckEnv(1, seed=0, randomize=False, **FAST) as env:
+        ctx = env._workers[0].slots[0.0].ctx
+        for _ in range(3):
+            env.reset()
+            fric, gain, bias = _dr_snapshot(env)
+            np.testing.assert_array_equal(fric, ctx.base_friction)
+            np.testing.assert_array_equal(gain, ctx.base_gainprm0)
+            np.testing.assert_array_equal(bias, ctx.base_biasprm1)
+
+
+def test_env_rejects_bad_actions_and_args() -> None:
+    with VecDuckEnv(2, seed=0, **FAST) as env:
+        env.reset()
+        for bad in (
+            np.zeros((2, ACTION_DIM - 1)),
+            np.zeros((3, ACTION_DIM)),
+            np.zeros(ACTION_DIM),
+            np.full((2, ACTION_DIM), np.nan),
+            np.full((2, ACTION_DIM), np.inf),
+        ):
+            with pytest.raises(ValueError):
+                env.step(bad)
+    for kw in ({"num_envs": 0}, {"max_episode_steps": 0}, {"payloads_kg": ()}):
+        with pytest.raises(ValueError):
+            VecDuckEnv(**{"num_envs": 1, **kw})
+
+
+def test_env_context_manager_closes_executor() -> None:
+    with VecDuckEnv(2, seed=0, **FAST) as env:
+        env.reset()
+        assert env._executor is not None
+    assert env._executor is None
+    env.close()  # idempotent
+    with pytest.raises(RuntimeError, match="closed"):
+        env.step(np.zeros((2, ACTION_DIM)))
+    with pytest.raises(RuntimeError, match="closed"):
+        env.reset()
+
+
+# --- rl.export_onnx (needs `--group rl`) -------------------------------------------------------
+
+
+@pytest.fixture
+def export_mod():
+    pytest.importorskip("onnx")
+    pytest.importorskip("onnxruntime")
+    import rl.export_onnx as export_mod
+
+    return export_mod
+
+
+def _spec(acts: tuple[str, ...] = ("tanh", "linear")):
+    """Seeded float32 MLP 41->32->...->10 with one layer per activation, plus norm stats."""
+    rng = np.random.default_rng(5)
+    widths = [OBS_DIM, *[32] * (len(acts) - 1), ACTION_DIM]
+    layers = [
+        (
+            rng.normal(0, 0.3, (n_out, n_in)).astype(np.float32),
+            rng.normal(0, 0.1, n_out).astype(np.float32),
+            act,
+        )
+        for n_in, n_out, act in zip(widths[:-1], widths[1:], acts, strict=True)
+    ]
+    mean = rng.normal(0, 0.5, OBS_DIM).astype(np.float32)
+    std = rng.uniform(0.5, 2.0, OBS_DIM).astype(np.float32)
+    return layers, mean, std
+
+
+@pytest.mark.parametrize("acts", [("tanh", "linear"), ("tanh", "tanh"), ("linear",)])
+def test_export_onnx_graph_json_and_runtime_parity(export_mod, tmp_path, acts) -> None:
+    import onnx
+
+    from rl.policy import OnnxPolicy
+
+    layers, mean, std = _spec(acts)
+    onnx_p, json_p = tmp_path / "out" / "policy.onnx", tmp_path / "out" / "policy_weights.json"
+    err = export_mod.export_policy(layers, mean, std, onnx_p, json_p, obs_clip=4.0)
+    assert 0.0 <= err < 1e-5
+
+    m = onnx.load(str(onnx_p))
+    onnx.checker.check_model(m)
+    assert [(o.domain, o.version) for o in m.opset_import] == [("", 17)]
+
+    def dims(vi) -> list[int]:
+        return [d.dim_value for d in vi.type.tensor_type.shape.dim]
+
+    assert [(i.name, dims(i)) for i in m.graph.input] == [("obs", [1, OBS_DIM])]
+    assert [(o.name, dims(o)) for o in m.graph.output] == [("action", [1, ACTION_DIM])]
+
+    payload = json.loads(json_p.read_text())
+    assert (payload["obs_dim"], payload["action_dim"], payload["obs_clip"]) == (41, 10, 4.0)
+    assert [la["activation"] for la in payload["layers"]] == list(acts)
+
+    onnx_pol, np_pol = OnnxPolicy(onnx_p), NumpyPolicy(json_p)
+    obs = np.random.default_rng(9).normal(0, 1, (32, OBS_DIM)).astype(np.float32)
+    ref = np.clip(export_mod._numpy_forward(obs, mean, std, 4.0, layers), -1.0, 1.0)
+    for o, r in zip(obs, ref, strict=True):
+        a_onnx, a_np = onnx_pol.act(o), np_pol.act(o)
+        assert a_onnx.shape == a_np.shape == (ACTION_DIM,)
+        np.testing.assert_allclose(a_onnx, r, atol=1e-5, rtol=0)
+        np.testing.assert_allclose(a_np, r, atol=1e-5, rtol=0)
+
+    assert export_mod.verify_onnx_parity(onnx_p, json_p, num_samples=16) < 1e-5
+    with pytest.raises(AssertionError, match="parity"):
+        export_mod.verify_onnx_parity(onnx_p, json_p, tol=0.0)
+
+
+class _Arr:
+    """Torch-free stand-in for `tensor.detach().cpu().numpy()`."""
+
+    def __init__(self, a: np.ndarray) -> None:
+        self.a = a
+
+    def detach(self):
+        return self
+
+    def cpu(self):
+        return self
+
+    def numpy(self) -> np.ndarray:
+        return self.a
+
+
+class Linear:
+    def __init__(self, w: np.ndarray, b: np.ndarray) -> None:
+        self.weight, self.bias = _Arr(w), _Arr(b)
+
+
+class Tanh:
+    pass
+
+
+class ReLU:
+    pass
+
+
+class _Seq:
+    def __init__(self, *mods) -> None:
+        self.mods = mods
+
+    def children(self):
+        return iter(self.mods)
+
+
+def test_extract_mlp_layers_without_torch(export_mod) -> None:
+    (w0, b0, _), (w1, b1, _) = _spec()[0]
+    layers = export_mod.extract_mlp_layers(_Seq(Linear(w0, b0), Tanh(), Linear(w1, b1)))
+    assert [(w.shape, b.shape, a) for w, b, a in layers] == [
+        ((32, OBS_DIM), (32,), "tanh"),
+        ((ACTION_DIM, 32), (ACTION_DIM,), "linear"),
+    ]
+    with pytest.raises(ValueError, match="ReLU"):
+        export_mod.extract_mlp_layers(_Seq(Linear(w0, b0), ReLU(), Linear(w1, b1)))
+    with pytest.raises(ValueError, match="Linear"):
+        export_mod.extract_mlp_layers(_Seq(Tanh(), Linear(w1, b1)))
+    with pytest.raises(ValueError, match="no Linear"):
+        export_mod.extract_mlp_layers(_Seq())
+
+
+def test_export_torch_actor_parity(export_mod, tmp_path) -> None:
+    torch = pytest.importorskip("torch")
+    torch.manual_seed(0)
+    actor = torch.nn.Sequential(
+        torch.nn.Linear(OBS_DIM, 32), torch.nn.Tanh(), torch.nn.Linear(32, ACTION_DIM)
+    )
+    _, mean, std = _spec()
+    err = export_mod.export_policy(
+        export_mod.extract_mlp_layers(actor),
+        mean,
+        std,
+        tmp_path / "p.onnx",
+        tmp_path / "p.json",
+        torch_actor=actor,
+    )
+    assert err < 1e-5
+
+
+def _bad_spec(kind: str):
+    layers, mean, std = _spec()
+    (w0, b0, a0), (w1, b1, a1) = layers
+    clip = 10.0
+    if kind == "in_dim":
+        layers = [(w0[:, :-1], b0, a0), (w1, b1, a1)]
+    elif kind == "bias":
+        layers = [(w0, b0[:-1], a0), (w1, b1, a1)]
+    elif kind == "chain":
+        layers = [(w0, b0, a0), (w1[:, :-1], b1, a1)]
+    elif kind == "out_dim":
+        layers = [(w0, b0, a0), (w1[:-1], b1[:-1], a1)]
+    elif kind == "act":
+        layers = [(w0, b0, "relu"), (w1, b1, a1)]
+    elif kind == "nan_w":
+        layers = [(np.where(w0 == w0[0, 0], np.nan, w0), b0, a0), (w1, b1, a1)]
+    elif kind == "mean_shape":
+        mean = mean[:-1]
+    elif kind.startswith("std_"):
+        std = std.copy()
+        std[3] = {"std_zero": 0.0, "std_neg": -1.0, "std_nan": np.nan}[kind]
+    else:
+        clip = {"clip_zero": 0.0, "clip_neg": -1.0, "clip_nan": math.nan, "clip_inf": math.inf}[
+            kind
+        ]
+    return layers, mean, std, clip
+
+
+_BAD_KINDS = "in_dim bias chain out_dim act nan_w mean_shape std_zero std_neg std_nan"
+_BAD_KINDS += " clip_zero clip_neg clip_nan clip_inf"
+
+
+@pytest.mark.parametrize("kind", _BAD_KINDS.split())
+def test_export_rejects_invalid_spec(export_mod, tmp_path, kind: str) -> None:
+    layers, mean, std, clip = _bad_spec(kind)
+    onnx_p, json_p = tmp_path / "p.onnx", tmp_path / "p.json"
+    with pytest.raises(ValueError):
+        export_mod.export_policy(layers, mean, std, onnx_p, json_p, obs_clip=clip)
+    assert not onnx_p.exists() and not json_p.exists()
