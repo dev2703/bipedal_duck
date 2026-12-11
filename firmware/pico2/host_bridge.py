@@ -5,6 +5,8 @@ No pyserial dependency: pass any object with ``write(bytes)`` and either ``readl
 Reads must be non-blocking-ish: an empty/``None`` line means "nothing available".
 """
 
+import math
+
 from firmware.pico2 import protocol
 
 HB_SEQ_MOD = 1 << 16
@@ -37,6 +39,8 @@ class PicoHostBridge:
 
     def send_antennas(self, left_us, right_us):
         """Send an ``ANT`` frame (pico clamps to 1000-2000 us)."""
+        if not (math.isfinite(left_us) and math.isfinite(right_us)):
+            raise ValueError("antenna pulse widths must be finite")
         self._write(protocol.encode("ANT", int(left_us), int(right_us)))
 
     # -- pico -> host ----------------------------------------------------------------
@@ -55,11 +59,16 @@ class PicoHostBridge:
         if msg_type == "FOOT":
             if len(fields) != 3:
                 raise ValueError("FOOT needs 3 fields")
+            if any(f not in ("0", "1") for f in fields):
+                raise ValueError("FOOT fields must be 0 or 1")
             return msg_type, tuple(f == "1" for f in fields)
         if msg_type == "IMU":
             if len(fields) != 5:
                 raise ValueError("IMU needs 5 fields")
-            return msg_type, (*(float(f) for f in fields[:4]), int(fields[4]))
+            quat = tuple(float(f) for f in fields[:4])
+            if not all(math.isfinite(q) for q in quat):
+                raise ValueError("IMU quaternion must be finite")
+            return msg_type, (*quat, int(fields[4]))
         if msg_type == "FAULT":
             if len(fields) != 2:
                 raise ValueError("FAULT needs 2 fields")

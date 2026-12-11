@@ -176,6 +176,10 @@ def _with_crc(body: bytes) -> bytes:
         (b"HB,7\n", "missing CRC separator"),
         (b"HB,7*A\n", "bad CRC field length"),
         (b"HB,7*ZZ\n", "bad CRC field"),
+        (b"HB,7* C\n", "bad CRC field"),
+        (b"HB,7*+C\n", "bad CRC field"),
+        (b"HB,7*ac\n", "bad CRC field"),
+        (b"HB,7*\xc3\xa9\n", "bad CRC field"),
         (_with_crc(b"HB,\x017"), "non-printable"),
         (_with_crc(b"XYZ,1"), "unknown message type"),
     ],
@@ -295,6 +299,25 @@ def test_host_bridge_decodes_telemetry_and_counts_bad_frames() -> None:
     assert isinstance(bridge.imu[4], int)
     assert bridge.fault == (True, "hb_timeout")
     assert bridge.poll() == []
+
+
+def test_host_bridge_rejects_malformed_values() -> None:
+    for frame in (
+        protocol.encode("FOOT", 2, 0, 0),
+        protocol.encode("FOOT", "", 0, 0),
+        protocol.encode("IMU", "nan", 0, 0, 1, 5),
+        protocol.encode("IMU", 0, "inf", 0, 1, 5),
+    ):
+        with pytest.raises(ValueError):
+            PicoHostBridge.parse(frame)
+    stream = FakeSerial([])
+    bridge = PicoHostBridge(stream)
+    for bad in (float("inf"), float("-inf"), float("nan")):
+        with pytest.raises(ValueError, match="finite"):
+            bridge.send_antennas(bad, 1500)
+        with pytest.raises(ValueError, match="finite"):
+            bridge.send_antennas(1500, bad)
+    assert stream.written == []
 
 
 # -- MicroPython & RP2350 E9 invariants -----------------------------------------------------
