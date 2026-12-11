@@ -368,7 +368,8 @@ def train_ppo(
                     for env_i in np.flatnonzero(buf_truncated[t]):
                         next_val[env_i] = trunc_values[(t, int(env_i))]
                 delta = buf_rewards[t] + gamma * next_val * nonterminal - buf_values[t]
-                last_gae = delta + gamma * gae_lambda * nonterminal * last_gae
+                cut = 1.0 - np.maximum(buf_terminated[t], buf_truncated[t])
+                last_gae = delta + gamma * gae_lambda * cut * last_gae
                 advantages[t] = last_gae
 
             returns = advantages + buf_values
