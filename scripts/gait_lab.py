@@ -37,8 +37,9 @@ FOOTNOTE = f"""\
 Honesty notes:
   (a) Clear(orig) is measured at the foot marker origin. The foot_assembly sole sits slightly
       lower because of max_foot_roll_rad, so true sole clearance differs from this column.
-  (b) The ~1 cm step height is capped by the STS3215 ~{STS3215_MAX_VEL_RAD_S:.1f} rad/s
-      (est.) no-load velocity limit, not by geometry; the real servo loses speed under load.
+  (b) Step height (1.2-2 cm at P=0.8, depending on command) is capped by the STS3215
+      ~{STS3215_MAX_VEL_RAD_S:.1f} rad/s (est.) no-load velocity limit, not by geometry; the real
+      servo loses speed under load.
   (c) Open-loop Mode B playback saturates peak stall torque (100%) and walk_fwd drifts backward
       without balance feedback. That is expected, and is why Slice 5 closed-loop RL is required.
 """
