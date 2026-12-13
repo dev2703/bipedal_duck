@@ -17,6 +17,10 @@ def test_joint_pid_validation_and_anti_windup() -> None:
             with pytest.raises(ValueError):
                 JointPID(*args)
 
+    with pytest.raises(ValueError, match="i_limit"):
+        JointPID(1.0, ki=1.0, i_limit=0.0)
+    JointPID(1.0, ki=0.0, i_limit=0.0)  # integral off by choice is fine
+
     pid = JointPID(kp=10.0, ki=5.0, kd=2.0, i_limit=0.1)
     full = dict.fromkeys(JOINTS, 0.0)
     obs = SimHAL(build_model("motor")).read_obs()
