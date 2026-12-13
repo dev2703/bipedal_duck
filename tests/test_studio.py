@@ -41,7 +41,7 @@ STATE_KEYS = {
 def studio() -> Iterator[tuple[StudioSim, str]]:
     sim = StudioSim(render=False)
     server = make_server(sim, "127.0.0.1", port=0)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(target=lambda: server.serve_forever(poll_interval=0.01), daemon=True)
     thread.start()
     try:
         yield sim, f"http://127.0.0.1:{server.server_address[1]}"
