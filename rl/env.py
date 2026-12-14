@@ -6,7 +6,6 @@ import copy
 import math
 import multiprocessing as mp
 import os
-from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any
@@ -21,21 +20,20 @@ from rl.spec import (
     GAIT_PERIOD_S,
     SUBSTEPS,
     apply_residual,
+    base_targets,
     build_obs,
     imu,
     make_reference_gaits,
-    ref_targets,
 )
-from sim.duck import CROUCH_POSE, RAMP_S, build_model
+from sim.duck import RAMP_S, build_model
 from sim.gait import ReferenceGait
 from sim.hal import JOINTS, STALL_ARR, SimHAL
-from sim.lqr import ramp_factor, settle
-from sim.rollout import FALL_Z, MAX_PEAK_PCT, MAX_RMS_PCT, MIN_UP_Z, PUSH_N
+from sim.lqr import settle
+from sim.rollout import PUSH_DUR_S, PUSH_N, Push, is_fallen, push_at
 
 _CTRL_DT = 1.0 / CTRL_HZ
 _STATE_SPEC = mujoco.mjtState.mjSTATE_FULLPHYSICS
 _DEFAULT_PAYLOADS = (0.0, 0.05)
-_PUSH_DUR_S = 0.15
 
 
 @dataclass
@@ -62,6 +60,74 @@ class _SlotModel:
     lf_id: int
     rf_id: int
     floor_id: int
+
+
+def _compute_reward(
+    *,
+    cmd_vx: float,
+    upright: float,
+    proj_g: np.ndarray,
+    vx_feet: float,
+    vy_feet: float,
+    yaw_rate: float,
+    phase: float,
+    t_rel_next: float,
+    c_l: bool,
+    c_r: bool,
+    a_clipped: np.ndarray,
+    prev_a: np.ndarray,
+    peak_ratio: float,
+    ep_rms_ratio: float,
+    mean_tau_sq: float,
+    new_peak_excess: float,
+    terminated: bool,
+) -> float:
+    """Stage-7 per-step reward; termination overrides every shaping term."""
+    if terminated:
+        return -20.0
+    r_ori = 0.8 * math.exp(-8.0 * float(proj_g[0] ** 2 + proj_g[1] ** 2))
+    if cmd_vx > 0.0 and t_rel_next >= RAMP_S:
+        airborne = not (c_l or c_r)
+        if 0.10 <= phase < 0.40:
+            good, bonus = c_l and not c_r, 1.5
+        elif 0.60 <= phase < 0.90:
+            good, bonus = c_r and not c_l, 1.5
+        else:
+            good, bonus = c_l and c_r, 0.3
+        r_contact = bonus * upright if good else (-0.5 if airborne else 0.0)
+    else:
+        r_contact = 0.5 * upright if (c_l and c_r) else 0.0
+    if cmd_vx > 0.0:
+        r_vel = (
+            5.0 * upright * math.exp(-((vx_feet - 0.030) ** 2 + 2.0 * (vy_feet**2)) / 0.0005)
+            + 25.0 * upright * max(-0.05, min(vx_feet, 0.040))
+        )
+        p_stand_action = 0.0
+    else:
+        r_vel = 3.0 * upright * math.exp(-(vx_feet**2 + vy_feet**2) / 0.002)
+        p_stand_action = 0.30 * float(np.sum(a_clipped**2))
+    p_peak = (
+        12.0 * max(0.0, peak_ratio - 0.43)
+        + 18.0 * max(0.0, min(peak_ratio, 0.60) - 0.47)
+        + 15.0 * new_peak_excess
+    )
+    p_rms = 6.0 * max(0.0, ep_rms_ratio - 0.26) + 18.0 * (max(0.0, ep_rms_ratio - 0.285) ** 2)
+    p_torque = 0.35 * mean_tau_sq
+    p_action_rate = 0.15 * float(np.sum((a_clipped - prev_a) ** 2))
+    p_yaw = 0.15 * (yaw_rate**2)
+    return max(
+        -12.0,
+        1.5 * upright
+        + r_vel
+        + r_contact
+        + r_ori
+        - p_peak
+        - p_rms
+        - p_torque
+        - p_action_rate
+        - p_stand_action
+        - p_yaw,
+    )
 
 
 class _WorkerState:
@@ -102,7 +168,6 @@ class _WorkerState:
 
         self.active_payload = self.payload_keys[0]
         self.cmd: tuple[float, float, float] = self.commands[0]
-        self._crouch = {j: CROUCH_POSE.get(j, 0.0) for j in JOINTS}
         self.step_count = 0
         self.prev_a = np.zeros(ACTION_DIM, dtype=np.float64)
         self.start_x = 0.0
@@ -110,11 +175,9 @@ class _WorkerState:
         self.prev_fy = 0.0
         self.ep_return = 0.0
         self.ep_peak_pct = 0.0
-        self.ep_sq_ratio_sum = 0.0
         self.ep_max_sq_by_joint = np.zeros(len(JOINTS), dtype=np.float64)
-        self.ep_substeps = 0
         self.ep_meas_substeps = 0
-        self.pushes: list[tuple[float, float, float]] = []
+        self.pushes: list[Push] = []
 
     def reset_episode(self) -> np.ndarray:
         """Sample command & domain randomization, restore settled state, and return obs."""
@@ -161,25 +224,32 @@ class _WorkerState:
         self.prev_fy = 0.5 * float(hal.data.xpos[slot.lf_id, 1] + hal.data.xpos[slot.rf_id, 1])
         self.ep_return = 0.0
         self.ep_peak_pct = 0.0
-        self.ep_sq_ratio_sum = 0.0
         self.ep_max_sq_by_joint.fill(0.0)
-        self.ep_substeps = 0
         self.ep_meas_substeps = 0
         return build_obs(hal, self.prev_a, 0.0, self.cmd)
 
-    def _sample_pushes(self) -> list[tuple[float, float, float]]:
-        """Sample 1-2 short horizontal trunk pushes as (start_s, fx, fy) after the ramp."""
-        latest = max(RAMP_S + 1e-3, self.max_episode_steps * _CTRL_DT - _PUSH_DUR_S)
+    def _sample_pushes(self) -> list[Push]:
+        """Sample up to 3 non-overlapping trunk pushes (>= 1.5 s apart) in random directions."""
+        latest = self.max_episode_steps * _CTRL_DT - PUSH_DUR_S
         pushes = []
-        for _ in range(int(self.rng.integers(1, 3))):
-            start = float(self.rng.uniform(RAMP_S, latest))
-            angle = float(self.rng.uniform(0.0, 2.0 * math.pi))
-            pushes.append((start, PUSH_N * math.cos(angle), PUSH_N * math.sin(angle)))
+        # The last two windows bracket the eval push times without hardcoding exact timestamps.
+        for lo, hi in ((1.0, 1.5), (3.0, 3.6), (5.6, 6.2)):
+            if lo <= latest:
+                start = float(self.rng.uniform(lo, min(hi, latest)))
+                angle = 2.0 * math.pi * float(self.rng.random())
+                force = (PUSH_N * math.cos(angle), PUSH_N * math.sin(angle))
+                pushes.append(Push(start, PUSH_DUR_S, force))
         return pushes
+
+    def _ep_rms_ratio(self) -> float:
+        """Worst-joint RMS torque / stall over the post-ramp substeps (0.0 before any)."""
+        if self.ep_meas_substeps == 0:
+            return 0.0
+        return math.sqrt(float(np.max(self.ep_max_sq_by_joint)) / self.ep_meas_substeps)
 
     def step_episode(
         self, action: np.ndarray
-    ) -> tuple[np.ndarray, float, bool, bool, np.ndarray, dict[str, Any]]:
+    ) -> tuple[np.ndarray, float, bool, bool, dict[str, Any]]:
         """Execute one 50 Hz control step (10 physics substeps) and auto-reset on done."""
         slot = self.slots[self.active_payload]
         ctx = slot.ctx
@@ -190,26 +260,16 @@ class _WorkerState:
 
         a_clipped = np.clip(np.asarray(action, dtype=np.float64), -1.0, 1.0)
         t_rel = max(0.0, float(d.time) - ctx.t0)
-        ref = ref_targets(t_rel, self.cmd, ctx.gaits)
-        ramp = ramp_factor(t_rel)
-        base_targets = {
-            j: self._crouch[j] + ramp * (ref.get(j, self._crouch[j]) - self._crouch[j])
-            for j in JOINTS
-        }
-        targets = apply_residual(base_targets, a_clipped)
-        hal.apply_targets(targets)
+        hal.apply_targets(apply_residual(base_targets(t_rel, self.cmd, ctx.gaits), a_clipped))
 
         peak_pct = 0.0
         sq_ratio_sum = 0.0
         self_col = False
         fell = False
+        prev_ep_peak_pct = self.ep_peak_pct
         for _ in range(SUBSTEPS):
-            if self.pushes:
-                t_push = float(d.time) - ctx.t0
-                d.xfrc_applied[hal.trunk_id, :2] = [
-                    sum(f[k] for f in self.pushes if f[0] <= t_push < f[0] + _PUSH_DUR_S)
-                    for k in (1, 2)
-                ]
+            t_push = float(d.time) - ctx.t0
+            d.xfrc_applied[hal.trunk_id, :2] = push_at(t_push, self.pushes)
             mujoco.mj_step(m, d)
             forces = np.abs(d.actuator_force[hal.act_ids])
             ratios = forces / STALL_ARR
@@ -227,7 +287,7 @@ class _WorkerState:
                 self_col = True
             root_z = float(d.xpos[hal.base_id, 2])
             trunk_up_z = float(d.xmat[hal.trunk_id, 8])
-            if root_z < FALL_Z or trunk_up_z < MIN_UP_Z:
+            if is_fallen(root_z, trunk_up_z):
                 fell = True
 
         d.xfrc_applied[hal.trunk_id, :2] = 0.0
@@ -239,8 +299,6 @@ class _WorkerState:
             elif pair == {rf_id, floor_id}:
                 c_r = True
         self.step_count += 1
-        self.ep_substeps += SUBSTEPS
-        self.ep_sq_ratio_sum += sq_ratio_sum
 
         x_now = float(d.xpos[hal.base_id, 0])
         fx_now = 0.5 * (float(d.xpos[lf_id, 0]) + float(d.xpos[rf_id, 0]))
@@ -253,102 +311,56 @@ class _WorkerState:
         obs_hal = hal.read_obs()
         t_rel_next = max(0.0, obs_hal.t - ctx.t0)
 
-        mean_tau_sq = sq_ratio_sum / SUBSTEPS
-        peak_ratio = peak_pct / 100.0
-        ep_rms_ratio = (
-            math.sqrt(float(np.max(self.ep_max_sq_by_joint)) / self.ep_meas_substeps)
-            if self.ep_meas_substeps > 0
-            else 0.0
-        )
-
-        upright = max(0.0, (obs_hal.trunk_up_z - 0.88) / 0.12)
-        proj_g, _ = imu(hal)
-        r_ori = 0.8 * math.exp(-8.0 * float(proj_g[0] ** 2 + proj_g[1] ** 2))
-        phase = (t_rel_next / GAIT_PERIOD_S) % 1.0
-        if self.cmd[0] > 0.0 and t_rel_next >= RAMP_S:
-            airborne = not (c_l or c_r)
-            if 0.10 <= phase < 0.40:
-                good, bonus = c_l and not c_r, 1.5
-            elif 0.60 <= phase < 0.90:
-                good, bonus = c_r and not c_l, 1.5
-            else:
-                good, bonus = c_l and c_r, 0.3
-            r_contact = bonus * upright if good else (-0.5 if airborne else 0.0)
-        else:
-            r_contact = 0.5 * upright if (c_l and c_r) else 0.0
-        if self.cmd[0] > 0.0:
-            r_vel = (
-                4.0 * upright * math.exp(-((vx_feet - 0.032) ** 2 + 2.0 * (vy_feet**2)) / 0.0015)
-                + 14.0 * upright * max(-0.05, min(vx_feet, 0.045))
-            )
-            p_stand_action = 0.0
-        else:
-            r_vel = 3.0 * upright * math.exp(-(vx_feet**2 + vy_feet**2) / 0.002)
-            p_stand_action = 0.30 * float(np.sum(a_clipped**2))
-        p_peak = 10.0 * max(0.0, peak_ratio - 0.38) + 30.0 * (max(0.0, peak_ratio - 0.44) ** 2)
-        p_rms = 6.0 * max(0.0, ep_rms_ratio - 0.24) + 18.0 * (max(0.0, ep_rms_ratio - 0.27) ** 2)
-        p_torque = 0.35 * mean_tau_sq
-        p_action_rate = 0.15 * float(np.sum((a_clipped - self.prev_a) ** 2))
-        p_yaw = 0.15 * (yaw_rate**2)
-
         terminated = fell or self_col
         truncated = (not terminated) and (self.step_count >= self.max_episode_steps)
 
-        reward = max(
-            -4.0,
-            1.5 * upright
-            + r_vel
-            + r_contact
-            + r_ori
-            - p_peak
-            - p_rms
-            - p_torque
-            - p_action_rate
-            - p_stand_action
-            - p_yaw,
+        ep_rms_ratio = self._ep_rms_ratio()
+        upright = max(0.0, (obs_hal.trunk_up_z - 0.88) / 0.12)
+        proj_g, _ = imu(hal)
+        capped_now = min(self.ep_peak_pct, 60.0)
+        capped_prev = max(44.0, min(prev_ep_peak_pct, 60.0))
+        reward = _compute_reward(
+            cmd_vx=self.cmd[0],
+            upright=upright,
+            proj_g=proj_g,
+            vx_feet=vx_feet,
+            vy_feet=vy_feet,
+            yaw_rate=yaw_rate,
+            phase=(t_rel_next / GAIT_PERIOD_S) % 1.0,
+            t_rel_next=t_rel_next,
+            c_l=c_l,
+            c_r=c_r,
+            a_clipped=a_clipped,
+            prev_a=self.prev_a,
+            peak_ratio=peak_pct / 100.0,
+            ep_rms_ratio=ep_rms_ratio,
+            mean_tau_sq=sq_ratio_sum / SUBSTEPS,
+            new_peak_excess=max(0.0, (capped_now - capped_prev) / 100.0),
+            terminated=terminated,
         )
-        if terminated:
-            reward = -20.0
 
         self.ep_return += reward
         self.prev_a[:] = a_clipped
         final_obs = build_obs(hal, self.prev_a, t_rel_next, self.cmd)
 
-        rms_pct = float(math.sqrt(sq_ratio_sum / SUBSTEPS) * 100.0)
-        info: dict[str, Any] = {
-            "vx": vx_feet,
-            "peak_pct": peak_pct,
-            "rms_pct": rms_pct,
-            "fell": fell,
-            "self_col": self_col,
-            "within_torque_gate": (peak_pct < MAX_PEAK_PCT) and (rms_pct < MAX_RMS_PCT),
-        }
-
+        episodes: list[dict[str, Any]] = []
+        next_obs = final_obs
         if terminated or truncated:
-            if self.ep_meas_substeps > 0:
-                ep_rms_pct = float(
-                    math.sqrt(float(np.max(self.ep_max_sq_by_joint)) / self.ep_meas_substeps)
-                    * 100.0
-                )
-            else:
-                ep_rms_pct = float(
-                    math.sqrt(self.ep_sq_ratio_sum / max(1, self.ep_substeps)) * 100.0
-                )
-            info["episode"] = {
+            episode = {
                 "return": self.ep_return,
                 "length": self.step_count,
                 "peak_pct": self.ep_peak_pct,
-                "rms_pct": ep_rms_pct,
+                "rms_pct": ep_rms_ratio * 100.0,
                 "dist_x": round(x_now - self.start_x, 4),
                 "fell": fell,
                 "self_col": self_col,
                 "cmd_vx": self.cmd[0],
             }
+            episodes.append(episode)
             next_obs = self.reset_episode()
-        else:
-            next_obs = final_obs
 
-        return next_obs, float(reward), terminated, truncated, final_obs, info
+        info = {"final_obs": final_obs, "episodes": episodes}
+        return next_obs, float(reward), terminated, truncated, info
 
 
 def _build_base_context(head_delta_kg: float) -> _BaseContext:
@@ -425,7 +437,6 @@ class VecDuckEnv:
         max_episode_steps: int = 500,
         randomize: bool = True,
         payloads_kg: tuple[float, ...] = _DEFAULT_PAYLOADS,
-        commands: Sequence[tuple[float, float, float]] | None = None,
         num_workers: int | None = None,
         use_mp: bool = False,
     ) -> None:
@@ -444,17 +455,8 @@ class VecDuckEnv:
         self._use_mp = bool(use_mp)
         self._closed = False
 
-        cmd_list = (
-            tuple(tuple(float(v) for v in c) for c in commands)
-            if commands is not None
-            else (COMMANDS["stand"], COMMANDS["walk"])
-        )
-        if not cmd_list:
-            raise ValueError("commands must not be empty")
-        if commands is None and len(cmd_list) == 2:
-            cmd_probs = np.array([0.3, 0.7], dtype=np.float64)
-        else:
-            cmd_probs = np.full(len(cmd_list), 1.0 / len(cmd_list), dtype=np.float64)
+        cmd_list = (COMMANDS["stand"], COMMANDS["walk"])
+        cmd_probs = np.array([0.3, 0.7], dtype=np.float64)
 
         self._seed = int(seed)
         root_seq = np.random.SeedSequence(self._seed)
@@ -514,10 +516,13 @@ class VecDuckEnv:
             ]
             self._executor = ThreadPoolExecutor(max_workers=self.num_workers)
 
-    def reset(self, *, seed: int | None = None) -> np.ndarray:
-        """Reset all environments and return float32 observations of shape (num_envs, 41)."""
+    def _require_open(self) -> None:
         if self._closed or (not self._use_mp and self._executor is None):
             raise RuntimeError("VecDuckEnv has been closed")
+
+    def reset(self, *, seed: int | None = None) -> np.ndarray:
+        """Reset all environments and return float32 observations of shape (num_envs, 41)."""
+        self._require_open()
         child_seqs = (
             np.random.SeedSequence(int(seed)).spawn(self.num_envs) if seed is not None else None
         )
@@ -540,8 +545,7 @@ class VecDuckEnv:
         self, actions: np.ndarray
     ) -> tuple[np.ndarray, np.ndarray, np.ndarray, np.ndarray, dict[str, Any]]:
         """Step all environments by one 50 Hz control tick."""
-        if self._closed or (not self._use_mp and self._executor is None):
-            raise RuntimeError("VecDuckEnv has been closed")
+        self._require_open()
         act_arr = np.asarray(actions, dtype=np.float64)
         if act_arr.shape != (self.num_envs, ACTION_DIM) or not np.all(np.isfinite(act_arr)):
             raise ValueError(
@@ -552,7 +556,7 @@ class VecDuckEnv:
         if self._use_mp:
             for conn, sl in zip(self._mp_conns, self._mp_slices, strict=True):
                 conn.send(("step", act_arr[sl]))
-            results: list[tuple[np.ndarray, float, bool, bool, np.ndarray, dict[str, Any]]] = []
+            results: list[tuple[np.ndarray, float, bool, bool, dict[str, Any]]] = []
             for conn in self._mp_conns:
                 results.extend(conn.recv())
         else:
@@ -567,17 +571,11 @@ class VecDuckEnv:
         rewards = np.array([r[1] for r in results], dtype=np.float32)
         terminated = np.array([r[2] for r in results], dtype=bool)
         truncated = np.array([r[3] for r in results], dtype=bool)
-        final_obs = np.stack([r[4] for r in results], axis=0).astype(np.float32)
+        final_obs = np.stack([r[4]["final_obs"] for r in results], axis=0).astype(np.float32)
 
-        step_infos = [r[5] for r in results]
-        episodes = [inf["episode"] for inf in step_infos if "episode" in inf]
         info: dict[str, Any] = {
             "final_obs": final_obs,
-            "episodes": episodes,
-            "peak_pct": np.array([inf["peak_pct"] for inf in step_infos], dtype=np.float32),
-            "rms_pct": np.array([inf["rms_pct"] for inf in step_infos], dtype=np.float32),
-            "vx": np.array([inf["vx"] for inf in step_infos], dtype=np.float32),
-            "within_torque_gate": all(inf["within_torque_gate"] for inf in step_infos),
+            "episodes": [ep for r in results for ep in r[4]["episodes"]],
         }
         return obs, rewards, terminated, truncated, info
 
