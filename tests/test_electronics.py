@@ -558,6 +558,9 @@ def test_sysid_fit_rejects_malformed_input(tmp_path: Path) -> None:
         "too few rows": "\n".join([header, *body[:10]]),
         "non-numeric": "\n".join([header, body[0].replace(body[0].split(",")[3], "nan?"), *body]),
         "header only": header + "\n",
+        "comment row": "\n".join([header, "# junk", *body]),
+        "inline comment": "\n".join([header, f"{body[0]}#junk", *body[1:]]),
+        "blank row": "\n".join([header, *body[:10], "", *body[10:]]),
     }
     for name, bad in cases.items():
         with pytest.raises(ValueError):
