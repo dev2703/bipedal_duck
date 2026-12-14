@@ -2,12 +2,13 @@
 
 import json
 import math
+import sys
 
 import mujoco
 import numpy as np
 import pytest
 
-from rl.env import VecDuckEnv
+from rl.env import VecDuckEnv, _compute_reward
 from rl.policy import NumpyPolicy
 from rl.spec import (
     ACTION_DIM,
@@ -19,12 +20,14 @@ from rl.spec import (
     LEG_JOINTS,
     OBS_DIM,
     apply_residual,
+    base_targets,
     build_obs,
     imu,
     make_reference_gaits,
     ref_targets,
 )
-from sim.duck import CROUCH_POSE, build_model
+from rl.train_modal import ARTIFACTS_DIR, _compute_gae, _parse_args
+from sim.duck import CROUCH_POSE, RAMP_S, build_model
 from sim.hal import ANTENNA_JOINTS, HEAD_JOINTS, JOINTS, SimHAL
 from sim.lqr import settle
 
@@ -44,8 +47,8 @@ def hal(model: mujoco.MjModel) -> SimHAL:
     return SimHAL(model)
 
 
-def _obs(hal: SimHAL, t_rel: float = 0.0, **kw) -> np.ndarray:
-    return build_obs(hal, kw.get("prev_a", np.zeros(ACTION_DIM)), t_rel, kw.get("cmd", (0, 0, 0)))
+def _obs(hal: SimHAL, t_rel: float = 0.0) -> np.ndarray:
+    return build_obs(hal, np.zeros(ACTION_DIM), t_rel, (0, 0, 0))
 
 
 # --- rl.spec ---------------------------------------------------------------------------------
@@ -150,6 +153,17 @@ def test_ref_targets_commands(model: mujoco.MjModel) -> None:
         ref_targets(-1.0, COMMANDS["stand"], gaits)
 
 
+def test_base_targets_ramps_crouch_to_reference(model: mujoco.MjModel) -> None:
+    gaits, walk = make_reference_gaits(model), COMMANDS["walk"]
+    crouch = {j: CROUCH_POSE.get(j, 0.0) for j in JOINTS}
+    assert base_targets(0.0, walk, gaits) == pytest.approx(crouch, abs=1e-12)
+    for t in (RAMP_S, 2.0 * RAMP_S):
+        assert base_targets(t, walk, gaits) == pytest.approx(ref_targets(t, walk, gaits), abs=1e-12)
+    half, ref = base_targets(0.5 * RAMP_S, walk, gaits), ref_targets(0.5 * RAMP_S, walk, gaits)
+    assert half == pytest.approx({j: 0.5 * (crouch[j] + ref[j]) for j in JOINTS}, abs=1e-12)
+    assert any(abs(ref[j] - crouch[j]) > 1e-3 for j in LEG_JOINTS)  # walk ref != crouch
+
+
 def test_apply_residual_clips_scales_legs_and_zeroes_head() -> None:
     base = {j: 0.3 for j in JOINTS}
     action = np.array([2.0, -3.0, 0.5, -0.5, 1.0, 0.0, 0.1, -1.0, 7.0, -0.2])
@@ -180,8 +194,8 @@ def _rollout(env: VecDuckEnv, steps: int) -> list:
     out = [env.reset(seed=0)]
     for _ in range(steps):
         obs, rew, term, trunc, info = env.step(rng.uniform(-1.0, 1.0, (env.num_envs, ACTION_DIM)))
-        out += [obs, rew, term, trunc, info["final_obs"], info["peak_pct"], info["rms_pct"]]
-        out += [info["vx"], json.dumps(info["episodes"], sort_keys=True)]
+        out += [obs, rew, term, trunc, info["final_obs"]]
+        out.append(json.dumps(info["episodes"], sort_keys=True))
     return out
 
 
@@ -208,11 +222,10 @@ def test_env_shapes_finiteness_and_truncation_schema() -> None:
             obs, rew, term, trunc, info = env.step(np.zeros((n, ACTION_DIM)))
             assert obs.shape == info["final_obs"].shape == (n, OBS_DIM)
             assert obs.dtype == rew.dtype == np.float32 and rew.shape == (n,)
-            for key in ("final_obs", "peak_pct", "rms_pct", "vx"):
-                assert np.all(np.isfinite(info[key])), key
+            assert set(info) == {"final_obs", "episodes"}
+            assert np.all(np.isfinite(info["final_obs"]))
             assert np.all(np.isfinite(rew)) and np.all(np.isfinite(obs))
             assert not term.any()
-            assert isinstance(info["within_torque_gate"], bool)
             if step < horizon:
                 assert not trunc.any() and info["episodes"] == []
 
@@ -257,7 +270,10 @@ def _dr_snapshot(env: VecDuckEnv) -> tuple[np.ndarray, np.ndarray, np.ndarray]:
 def test_env_domain_randomization_toggles() -> None:
     with VecDuckEnv(1, seed=0, randomize=True, **FAST) as env:
         ctx = env._workers[0].slots[0.0].ctx
-        snaps = [(env.reset(), _dr_snapshot(env))[1] for _ in range(4)]
+        snaps = []
+        for _ in range(4):
+            env.reset()
+            snaps.append(_dr_snapshot(env))
     fric_scales = {round(float(f[0, 0] / ctx.base_friction[0, 0]), 9) for f, _, _ in snaps}
     kp_scales = {round(float(g[0] / ctx.base_gainprm0[0]), 9) for _, g, _ in snaps}
     assert len(fric_scales) == len(kp_scales) == 4
@@ -304,6 +320,119 @@ def test_env_context_manager_closes_executor() -> None:
         env.reset()
 
 
+def test_env_spawn_workers_match_threaded_env() -> None:
+    kw = {"max_episode_steps": 3, "randomize": False, "payloads_kg": (0.0,)}
+    act = np.zeros((2, ACTION_DIM))
+    with VecDuckEnv(num_envs=2, use_mp=True, **kw) as mp_env, VecDuckEnv(2, **kw) as th_env:
+        procs = list(mp_env._mp_procs)
+        assert len(procs) == mp_env.num_workers and mp_env._executor is None
+        assert all(p.is_alive() for p in procs)
+        np.testing.assert_array_equal(mp_env.reset(), th_env.reset())
+        for _ in range(3):
+            got, want = mp_env.step(act), th_env.step(act)
+            for x, y in zip(got[:4], want[:4], strict=True):
+                np.testing.assert_array_equal(x, y)
+            np.testing.assert_array_equal(got[4]["final_obs"], want[4]["final_obs"])
+    assert got[3].all() and len(got[4]["episodes"]) == 2
+    assert all(set(ep) == EP_KEYS for ep in got[4]["episodes"])
+    assert all(p.exitcode == 0 for p in procs)  # workers returned cleanly on "close"
+
+
+_REWARD_STAND = {
+    "cmd_vx": 0.0,
+    "upright": 1.0,
+    "proj_g": np.array([0.0, 0.0, -1.0]),
+    "vx_feet": 0.0,
+    "vy_feet": 0.0,
+    "yaw_rate": 0.0,
+    "phase": 0.5,
+    "t_rel_next": 2.0 * RAMP_S,
+    "c_l": True,
+    "c_r": True,
+    "a_clipped": np.zeros(ACTION_DIM),
+    "prev_a": np.zeros(ACTION_DIM),
+    "peak_ratio": 0.0,
+    "ep_rms_ratio": 0.0,
+    "mean_tau_sq": 0.0,
+    "new_peak_excess": 0.0,
+    "terminated": False,
+}
+_REWARD_WALK = {**_REWARD_STAND, "cmd_vx": COMMANDS["walk"][0], "vx_feet": 0.030}
+_HALF_ACTION = {"a_clipped": np.full(ACTION_DIM, 0.5), "prev_a": np.full(ACTION_DIM, 0.5)}
+
+
+@pytest.mark.parametrize(
+    ("kw", "expected"),
+    [
+        pytest.param(_REWARD_STAND, 1.5 + 3.0 + 0.5 + 0.8, id="stand"),
+        pytest.param({**_REWARD_STAND, **_HALF_ACTION}, 5.8 - 0.30 * 10 * 0.25, id="stand_action"),
+        pytest.param(_REWARD_WALK, 1.5 + (5.0 + 25.0 * 0.030) + 0.3 + 0.8, id="walk"),
+        pytest.param({**_REWARD_WALK, **_HALF_ACTION}, 8.35, id="walk_action_free"),
+        pytest.param({**_REWARD_WALK, "phase": 0.2, "c_r": False}, 9.55, id="walk_left_stance"),
+        pytest.param(
+            {**_REWARD_WALK, "phase": 0.2, "c_l": False, "c_r": False}, 7.55, id="walk_airborne"
+        ),
+        pytest.param({**_REWARD_STAND, "peak_ratio": 5.0, "mean_tau_sq": 99.0}, -12.0, id="floor"),
+        pytest.param({**_REWARD_WALK, "terminated": True, "peak_ratio": 9.0}, -20.0, id="term"),
+    ],
+)
+def test_compute_reward_pure_terms(kw: dict, expected: float) -> None:
+    assert _compute_reward(**kw) == pytest.approx(expected, abs=1e-9)
+
+
+# --- rl.train_modal (GAE + CLI are numpy-only; train_ppo needs torch) ------------------------
+
+
+def test_compute_gae_truncation_bootstraps_final_obs_without_leaking() -> None:
+    gamma, lam = 0.9, 0.95
+
+    def gae(rewards, values, last_value, terminated=(0, 0, 0), truncated=(0, 1, 0)) -> np.ndarray:
+        return _compute_gae(
+            np.array(rewards, np.float32)[:, None],
+            np.array(values, np.float32)[:, None],
+            np.array(terminated, np.float32)[:, None],
+            np.array(truncated, bool)[:, None],
+            np.array([last_value], np.float32),
+            {(1, 0): 3.0} if truncated[1] else {},  # V(final_obs) of the truncated episode
+            gamma,
+            lam,
+        )[:, 0]
+
+    adv = gae([1.0, 2.0, 100.0], [0.5, 0.7, 50.0], 7.0)
+    # t=1 bootstraps V(final_obs)=3.0, not values[2]=50.0 from the auto-reset episode.
+    np.testing.assert_allclose(adv[1], 2.0 + gamma * 3.0 - 0.7, rtol=1e-6)
+    np.testing.assert_allclose(adv[0], (1.0 + gamma * 0.7 - 0.5) + gamma * lam * 4.0, rtol=1e-6)
+    np.testing.assert_allclose(adv[2], 100.0 + gamma * 7.0 - 50.0, rtol=1e-6)
+    leaked = gae([1.0, 2.0, -500.0], [0.5, 0.7, -80.0], -9.0)
+    np.testing.assert_array_equal(leaked[:2], adv[:2])
+    # A termination at the same step drops the bootstrap entirely.
+    term = gae([1.0, 2.0, 100.0], [0.5, 0.7, 50.0], 7.0, terminated=(0, 1, 0), truncated=(0, 0, 0))
+    np.testing.assert_allclose(term[1], 2.0 - 0.7, rtol=1e-6)
+
+
+def test_train_cli_default_out_dir_is_smoke_subdir(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(sys, "argv", ["train_modal"])
+    out_dir = _parse_args().out_dir
+    assert out_dir == ARTIFACTS_DIR / "smoke" and out_dir != ARTIFACTS_DIR
+
+
+@pytest.mark.parametrize(
+    ("kw", "match"),
+    [
+        ({"num_envs": 0}, "num_envs"),
+        ({"rollout_steps": 0}, "rollout_steps"),
+        ({"eval_every_updates": -1}, "eval_every_updates"),
+    ],
+)
+def test_train_ppo_rejects_invalid_args(kw: dict, match: str) -> None:
+    pytest.importorskip("torch")  # train_ppo imports torch + onnx before validating
+    pytest.importorskip("onnx")
+    from rl.train_modal import train_ppo
+
+    with pytest.raises(ValueError, match=match):
+        train_ppo(max_steps=1, **kw)
+
+
 # --- rl.export_onnx (needs `--group rl`) -------------------------------------------------------
 
 
@@ -341,8 +470,9 @@ def test_export_onnx_graph_json_and_runtime_parity(export_mod, tmp_path, acts) -
 
     layers, mean, std = _spec(acts)
     onnx_p, json_p = tmp_path / "out" / "policy.onnx", tmp_path / "out" / "policy_weights.json"
+    tol = export_mod.DEFAULT_PARITY_TOL
     err = export_mod.export_policy(layers, mean, std, onnx_p, json_p, obs_clip=4.0)
-    assert 0.0 <= err < 1e-5
+    assert 0.0 <= err < tol
 
     m = onnx.load(str(onnx_p))
     onnx.checker.check_model(m)
@@ -360,14 +490,16 @@ def test_export_onnx_graph_json_and_runtime_parity(export_mod, tmp_path, acts) -
 
     onnx_pol, np_pol = OnnxPolicy(onnx_p), NumpyPolicy(json_p)
     obs = np.random.default_rng(9).normal(0, 1, (32, OBS_DIM)).astype(np.float32)
-    ref = np.clip(export_mod._numpy_forward(obs, mean, std, 4.0, layers), -1.0, 1.0)
+    ref = np_pol.forward(obs)
+    # JSON round-trip: the exported weights reproduce the in-memory float32 arrays exactly.
+    np.testing.assert_array_equal(NumpyPolicy.from_arrays(layers, mean, std, 4.0).forward(obs), ref)
     for o, r in zip(obs, ref, strict=True):
         a_onnx, a_np = onnx_pol.act(o), np_pol.act(o)
         assert a_onnx.shape == a_np.shape == (ACTION_DIM,)
-        np.testing.assert_allclose(a_onnx, r, atol=1e-5, rtol=0)
-        np.testing.assert_allclose(a_np, r, atol=1e-5, rtol=0)
+        np.testing.assert_allclose(a_onnx, r, atol=tol, rtol=0)
+        np.testing.assert_array_equal(a_np, r)
 
-    assert export_mod.verify_onnx_parity(onnx_p, json_p, num_samples=16) < 1e-5
+    assert export_mod.verify_onnx_parity(onnx_p, json_p, num_samples=16) < tol
     with pytest.raises(AssertionError, match="parity"):
         export_mod.verify_onnx_parity(onnx_p, json_p, tol=0.0)
 
@@ -439,44 +571,51 @@ def test_export_torch_actor_parity(export_mod, tmp_path) -> None:
         tmp_path / "p.json",
         torch_actor=actor,
     )
-    assert err < 1e-5
+    assert err < export_mod.DEFAULT_PARITY_TOL
 
 
-def _bad_spec(kind: str):
+def test_export_deletes_partial_files_on_parity_failure(export_mod, tmp_path) -> None:
     layers, mean, std = _spec()
-    (w0, b0, a0), (w1, b1, a1) = layers
-    clip = 10.0
-    if kind == "in_dim":
-        layers = [(w0[:, :-1], b0, a0), (w1, b1, a1)]
-    elif kind == "bias":
-        layers = [(w0, b0[:-1], a0), (w1, b1, a1)]
-    elif kind == "chain":
-        layers = [(w0, b0, a0), (w1[:, :-1], b1, a1)]
-    elif kind == "out_dim":
-        layers = [(w0, b0, a0), (w1[:-1], b1[:-1], a1)]
-    elif kind == "act":
-        layers = [(w0, b0, "relu"), (w1, b1, a1)]
-    elif kind == "nan_w":
-        layers = [(np.where(w0 == w0[0, 0], np.nan, w0), b0, a0), (w1, b1, a1)]
-    elif kind == "mean_shape":
-        mean = mean[:-1]
-    elif kind.startswith("std_"):
-        std = std.copy()
-        std[3] = {"std_zero": 0.0, "std_neg": -1.0, "std_nan": np.nan}[kind]
-    else:
-        clip = {"clip_zero": 0.0, "clip_neg": -1.0, "clip_nan": math.nan, "clip_inf": math.inf}[
-            kind
-        ]
-    return layers, mean, std, clip
+    onnx_p, json_p = tmp_path / "p.onnx", tmp_path / "p.json"
+    with pytest.raises(AssertionError, match="parity"):
+        export_mod.export_policy(layers, mean, std, onnx_p, json_p, parity_tol=0.0)
+    assert not onnx_p.exists() and not json_p.exists()
 
 
-_BAD_KINDS = "in_dim bias chain out_dim act nan_w mean_shape std_zero std_neg std_nan"
-_BAD_KINDS += " clip_zero clip_neg clip_nan clip_inf"
+_LAYERS, _MEAN, _STD = _spec()
+(_W0, _B0, _A0), (_W1, _B1, _A1) = _LAYERS
 
 
-@pytest.mark.parametrize("kind", _BAD_KINDS.split())
-def test_export_rejects_invalid_spec(export_mod, tmp_path, kind: str) -> None:
-    layers, mean, std, clip = _bad_spec(kind)
+def _with(arr: np.ndarray, idx, value: float) -> np.ndarray:
+    out = arr.copy()
+    out[idx] = value
+    return out
+
+
+def _bad(id_: str, layers=_LAYERS, mean=_MEAN, std=_STD, clip: float = 10.0):
+    return pytest.param(layers, mean, std, clip, id=id_)
+
+
+@pytest.mark.parametrize(
+    ("layers", "mean", "std", "clip"),
+    [
+        _bad("in_dim", layers=[(_W0[:, :-1], _B0, _A0), (_W1, _B1, _A1)]),
+        _bad("bias", layers=[(_W0, _B0[:-1], _A0), (_W1, _B1, _A1)]),
+        _bad("chain", layers=[(_W0, _B0, _A0), (_W1[:, :-1], _B1, _A1)]),
+        _bad("out_dim", layers=[(_W0, _B0, _A0), (_W1[:-1], _B1[:-1], _A1)]),
+        _bad("act", layers=[(_W0, _B0, "relu"), (_W1, _B1, _A1)]),
+        _bad("nan_w", layers=[(_with(_W0, (0, 0), np.nan), _B0, _A0), (_W1, _B1, _A1)]),
+        _bad("mean_shape", mean=_MEAN[:-1]),
+        _bad("std_zero", std=_with(_STD, 3, 0.0)),
+        _bad("std_neg", std=_with(_STD, 3, -1.0)),
+        _bad("std_nan", std=_with(_STD, 3, np.nan)),
+        _bad("clip_zero", clip=0.0),
+        _bad("clip_neg", clip=-1.0),
+        _bad("clip_nan", clip=math.nan),
+        _bad("clip_inf", clip=math.inf),
+    ],
+)
+def test_export_rejects_invalid_spec(export_mod, tmp_path, layers, mean, std, clip) -> None:
     onnx_p, json_p = tmp_path / "p.onnx", tmp_path / "p.json"
     with pytest.raises(ValueError):
         export_mod.export_policy(layers, mean, std, onnx_p, json_p, obs_clip=clip)

@@ -1,6 +1,7 @@
 """Tests for rl.policy runtimes, the rl.eval_sim2sim deployment-path gate, and scripts.rl_lab."""
 
 import json
+import math
 import subprocess
 import sys
 from pathlib import Path
@@ -8,9 +9,9 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from rl.eval_sim2sim import MIN_WALK_DIST_M, ScenarioResult, run_suite
+from rl.eval_sim2sim import MIN_WALK_DIST_M, ScenarioResult, eval_scenario, run_suite
 from rl.policy import NumpyPolicy, load_policy
-from rl.spec import ACTION_DIM, OBS_DIM
+from rl.spec import ACTION_DIM, COMMANDS, OBS_DIM
 from scripts.rl_lab import run_lab
 from sim.rollout import MAX_PEAK_PCT, MAX_RMS_PCT
 
@@ -63,6 +64,7 @@ def _write_json(path: Path, spec) -> Path:
 
 def _write_onnx(path: Path, spec) -> Path:
     """Build an opset-17 graph: Sub -> Div -> Clip -> (Gemm [-> Tanh]) per layer."""
+    # Independent oracle: hand-built here, not via rl/export_onnx.py, so parity is two-sided.
     onnx = pytest.importorskip("onnx")
     pytest.importorskip("onnxruntime")
     from onnx import TensorProto, helper, numpy_helper
@@ -168,18 +170,81 @@ def test_load_policy_unsupported_suffix(tmp_path: Path) -> None:
         load_policy(path)
 
 
+def test_from_arrays_matches_json_policy(json_dir: Path) -> None:
+    layers, mean, std, clip = _f32(_random_spec())
+    obs = _observations()
+    np.testing.assert_array_equal(
+        NumpyPolicy.from_arrays(layers, mean, std, clip).forward(obs),
+        NumpyPolicy(json_dir / "random.json").forward(obs),
+    )
+
+
+_LAYERS, _MEAN, _STD, _ = _random_spec()
+(_W0, _B0, _A0), *_REST = _LAYERS
+
+
+def _with(arr: np.ndarray, idx, value: float) -> np.ndarray:
+    out = arr.copy()
+    out[idx] = value
+    return out
+
+
+def _bad(id_: str, layers=_LAYERS, mean=_MEAN, std=_STD, clip: object = 4.0):
+    return pytest.param(layers, mean, std, clip, id=id_)
+
+
+@pytest.mark.parametrize(
+    ("layers", "mean", "std", "clip"),
+    [
+        _bad("no_layers", layers=[]),
+        _bad("in_dim", layers=[(_W0[:, :-1], _B0, _A0), *_REST]),
+        _bad("bias", layers=[(_W0, _B0[:-1], _A0), *_REST]),
+        _bad("out_dim", layers=_LAYERS[:-1]),
+        _bad("w_nan", layers=[(_with(_W0, (0, 0), np.nan), _B0, _A0), *_REST]),
+        _bad("b_inf", layers=[(_W0, _with(_B0, 0, np.inf), _A0), *_REST]),
+        _bad("w_bool", layers=[(_W0 > 0, _B0, _A0), *_REST]),
+        _bad("act_relu", layers=[(_W0, _B0, "relu"), *_REST]),
+        _bad("act_none", layers=[(_W0, _B0, None), *_REST]),
+        _bad("mean_shape", mean=_MEAN[:-1]),
+        _bad("mean_nan", mean=_with(_MEAN, 2, np.nan)),
+        _bad("std_inf", std=_with(_STD, 2, np.inf)),
+        _bad("std_zero", std=_with(_STD, 2, 0.0)),
+        _bad("std_neg", std=_with(_STD, 2, -1.0)),
+        _bad("clip_zero", clip=0.0),
+        _bad("clip_neg", clip=-1.0),
+        _bad("clip_nan", clip=math.nan),
+        _bad("clip_inf", clip=math.inf),
+        _bad("clip_bool", clip=True),
+        _bad("clip_str", clip="4.0"),
+    ],
+)
+def test_from_arrays_rejects_invalid(layers, mean, std, clip) -> None:
+    with pytest.raises(ValueError):
+        NumpyPolicy.from_arrays(layers, mean, std, clip)
+
+
+# --- NumpyPolicy + OnnxPolicy input validation (onnx cases skip without `--group rl`) ---
+
+
+@pytest.fixture(params=["json", "onnx"])
+def random_policy(request: pytest.FixtureRequest, json_dir: Path):
+    if request.param == "json":
+        return load_policy(json_dir / "random.json")
+    return load_policy(request.getfixturevalue("onnx_dir") / "random.onnx")
+
+
 @pytest.mark.parametrize("shape", [(OBS_DIM - 1,), (OBS_DIM + 1,), (1, OBS_DIM)])
-def test_numpy_rejects_wrong_shape(json_dir: Path, shape: tuple[int, ...]) -> None:
+def test_policy_rejects_wrong_shape(random_policy, shape: tuple[int, ...]) -> None:
     with pytest.raises(ValueError, match="shape"):
-        load_policy(json_dir / "random.json").act(np.zeros(shape, np.float32))
+        random_policy.act(np.zeros(shape, np.float32))
 
 
 @pytest.mark.parametrize("bad", [np.nan, np.inf, -np.inf])
-def test_numpy_rejects_non_finite(json_dir: Path, bad: float) -> None:
+def test_policy_rejects_non_finite(random_policy, bad: float) -> None:
     obs = np.zeros(OBS_DIM, np.float32)
     obs[5] = bad
     with pytest.raises(ValueError, match="finite"):
-        load_policy(json_dir / "random.json").act(obs)
+        random_policy.act(obs)
 
 
 # --- OnnxPolicy (skipped without the `rl` dependency group) ---
@@ -187,31 +252,21 @@ def test_numpy_rejects_non_finite(json_dir: Path, bad: float) -> None:
 
 @pytest.mark.parametrize("name", ["zero", "random"])
 def test_onnx_numpy_parity(onnx_dir: Path, json_dir: Path, name: str) -> None:
+    from rl.export_onnx import DEFAULT_PARITY_TOL  # onnx_dir already skipped without onnx
     from rl.policy import OnnxPolicy
 
+    spec = _random_spec() if name == "random" else _zero_spec()
     onnx_policy = load_policy(onnx_dir / f"{name}.onnx")
     numpy_policy = load_policy(json_dir / f"{name}.json")
+    array_policy = NumpyPolicy.from_arrays(*_f32(spec))
     assert isinstance(onnx_policy, OnnxPolicy)
     diffs = []
     for obs in _observations():
         a_onnx, a_np = onnx_policy.act(obs), numpy_policy.act(obs)
         _assert_action(a_onnx)
+        np.testing.assert_array_equal(array_policy.act(obs), a_np)
         diffs.append(np.max(np.abs(a_onnx - a_np)))
-    assert max(diffs) < 1e-5
-
-
-@pytest.mark.parametrize("shape", [(OBS_DIM - 1,), (OBS_DIM + 1,), (1, OBS_DIM)])
-def test_onnx_rejects_wrong_shape(onnx_dir: Path, shape: tuple[int, ...]) -> None:
-    with pytest.raises(ValueError, match="shape"):
-        load_policy(onnx_dir / "random.onnx").act(np.zeros(shape, np.float32))
-
-
-@pytest.mark.parametrize("bad", [np.nan, np.inf, -np.inf])
-def test_onnx_rejects_non_finite(onnx_dir: Path, bad: float) -> None:
-    obs = np.zeros(OBS_DIM, np.float32)
-    obs[5] = bad
-    with pytest.raises(ValueError, match="finite"):
-        load_policy(onnx_dir / "random.onnx").act(obs)
+    assert max(diffs) < DEFAULT_PARITY_TOL
 
 
 # --- eval_sim2sim negative control: zero residual == open-loop reference replay ---
@@ -241,6 +296,17 @@ def test_walk_100g_is_report_only(zero_suite: dict[str, ScenarioResult]) -> None
     assert zero_suite["walk +100g"].gating is False
 
 
+def test_eval_scenario_rejects_sub_step_duration(json_dir: Path) -> None:
+    # 0.0005 s < one 0.002 s physics step: must fail loudly, not hit an unbound loop variable.
+    with pytest.raises(ValueError, match="control step"):
+        eval_scenario(
+            load_policy(json_dir / "zero.json"),
+            name="tiny",
+            cmd=COMMANDS["stand"],
+            duration_s=0.0005,
+        )
+
+
 # --- scripts.rl_lab CLI ---
 
 
@@ -249,6 +315,12 @@ def test_rl_lab_missing_policy_points_to_training(tmp_path: Path) -> None:
         run_lab(tmp_path / "missing.onnx", 8.0)
     assert exc.value.code not in (0, None)
     assert "make rl_train" in str(exc.value.code)
+
+
+@pytest.mark.parametrize("duration_s", [0.0, -1.0, math.nan, math.inf])
+def test_rl_lab_rejects_bad_duration_before_loading(tmp_path: Path, duration_s: float) -> None:
+    with pytest.raises(ValueError, match="duration_s"):
+        run_lab(tmp_path / "missing.onnx", duration_s)
 
 
 def test_rl_lab_zero_residual_prints_table_and_fails(onnx_dir: Path) -> None:
