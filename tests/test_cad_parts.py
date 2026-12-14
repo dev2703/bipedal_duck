@@ -1,4 +1,4 @@
-"""Slice 3 CAD parts: build123d geometry, M2.5 hole patterns, STL/STEP export, cad_check parity.
+"""CAD parts: build123d geometry, M2.5 holes, sculpted head + beak, STL/STEP export, cad_check.
 
 Needs ``--group cad`` (build123d + trimesh); skips cleanly without it. Exports into a tmp dir so
 ``cad/out/`` is never touched.
@@ -14,12 +14,17 @@ import pytest
 bd = pytest.importorskip("build123d")
 trimesh = pytest.importorskip("trimesh")
 
-from cad import export  # noqa: E402
+from cad import export, sensory_head  # noqa: E402
 from cad.params import (  # noqa: E402
     BAY_BASE_Z_MM,
+    BAY_CENTER_X_MM,
+    BAY_PLATE_X_MM,
+    BAY_PLATE_Y_MM,
     BAY_PLATE_Z_MM,
+    HEAD_SHELL_WALL_MM,
     M25_HOLE_DIA_MM,
     MIN_WALL_MM,
+    MM_TO_M,
     PLA_DENSITY_G_CM3,
     STANDOFF_HEIGHT_MM,
     STANDOFF_OD_MM,
@@ -40,7 +45,10 @@ HOLE_PATTERNS = {
     "pi5": ("pi5_4gb", (-72.0, -10.0), (49.0, 58.0), (3.5, 23.5)),  # 85 mm board, asymmetric
 }
 POS_TOL_MM = 0.1
-EDGE_ELECTRONICS = {"pi5_4gb", "active_cooler", "5v_5a_buck", "holdup_caps_2x3300uF"}
+EDGE_ELECTRONICS = {
+    "pi5_4gb", "active_cooler", "duck_carrier_pcb", "carrier_low_parts", "k_estop_relay",
+    "f_main_clip", "j_batt_xt60", "bno085", "pico2", "holdup_caps_7x1000uF",
+}
 
 
 @pytest.fixture(scope="module")
@@ -179,6 +187,7 @@ def test_physical_budgets(exported):
 
     elec = [b for b in edge["bom"] if b["group"] == "electronics"]
     assert {b["name"] for b in elec} == EDGE_ELECTRONICS
+    assert set(cad_check.EDGE_ELECTRONICS) == {"duck_carrier_pcb", "holdup_caps_7x1000uF"}
     mass = np.array([b["mass_g"] for b in elec])
     com_x = mass @ np.array([b["center_m"][0] for b in elec]) / mass.sum()
     assert com_x <= 0.0
@@ -242,17 +251,95 @@ def test_fixture_matches_generator(exported):
     assert {fixture["parts"][n]["stl"] for n in PARTS} == {f"cad/out/{n}.stl" for n in PARTS}
 
 
-def test_cad_check_all_gates_pass(exported):
+def test_cad_check_main_passes_all_20_gates(exported, capsys):
     out, _ = exported
-    rows = cad_check.run(out / "mass_props.json")
-    failed = [(name, detail) for name, (ok, detail) in rows if not ok]
-    assert not failed, failed
-    names = [name for name, _ in rows]
+    assert cad_check.main(["--mass-props", str(out / "mass_props.json")]) == 0
+    stdout = capsys.readouterr().out
+    assert stdout.rstrip().endswith("20/20 gates passed")
+    rows = [ln for ln in stdout.splitlines() if ln.startswith(("PASS", "FAIL"))]
+    assert len(rows) == 20 and all(ln.startswith("PASS") for ln in rows), stdout
+    names = {ln[4:].split("  ")[1].strip() for ln in rows}
     for part in PARTS:
-        assert {f"{part} {g}" for g in ("mesh", "wall thickness", "keepouts", "ODM fit")} <= set(
-            names
-        )
-    assert {"head_cam sightline", "head mass <= 80 g", "rollout base", "rollout edge"} <= set(
-        names
-    )
-    assert len(rows) == 20
+        assert {f"{part} {g}" for g in ("mesh", "wall thickness", "keepouts", "ODM fit")} <= names
+    assert {"head_cam sightline", "head mass <= 80 g", "rollout base", "rollout edge",
+            "edge electronics CoM x <= 0", "licences / clean-room"} <= names
+    assert "head: 0/169 rays within +-30 deg blocked" in stdout
+
+
+# --- Torso cradle: one clean plate + standoffs, upper trays gone ---------------------------------
+def test_torso_is_plate_and_standoffs_only(solids):
+    """Bounding box stops at the standoff tops and the volume is the closed-form plate budget."""
+    z_top = BAY_BASE_Z_MM + BAY_PLATE_Z_MM + STANDOFF_HEIGHT_MM
+    for sku in ("base", "edge"):
+        bb = solids[f"torso_{sku}"].bounding_box()
+        lo, hi = (BAY_CENTER_X_MM - BAY_PLATE_X_MM / 2, -BAY_PLATE_Y_MM / 2, BAY_BASE_Z_MM), (
+            BAY_CENTER_X_MM + BAY_PLATE_X_MM / 2, BAY_PLATE_Y_MM / 2, z_top)
+        np.testing.assert_allclose(tuple(bb.min), lo, atol=1e-6)
+        np.testing.assert_allclose(tuple(bb.max), hi, atol=1e-6)  # z_top = -4.0: no trays
+    plate = BAY_PLATE_X_MM * BAY_PLATE_Y_MM * BAY_PLATE_Z_MM
+    slot = 10.0 * 48.0 * BAY_PLATE_Z_MM  # central weight-relief slot, clear of every boss
+    bosses = 8 * np.pi * (STANDOFF_OD_MM / 2) ** 2 * STANDOFF_HEIGHT_MM
+    holes = 8 * np.pi * (M25_HOLE_DIA_MM / 2) ** 2 * (BAY_PLATE_Z_MM + STANDOFF_HEIGHT_MM)
+    expected = plate - slot + bosses - holes
+    assert solids["torso_base"].volume == pytest.approx(expected, rel=1e-9)
+    assert solids["torso_edge"].volume == pytest.approx(expected, rel=1e-9)
+
+
+# --- Sculpted sensory head and beak -------------------------------------------------------------
+def _mesh_m(part, tmp_path: Path, name: str):
+    """Tessellate a build123d mm solid to a metre trimesh, the way ``cad.export`` does."""
+    path = tmp_path / f"{name}.stl"
+    bd.export_stl(part.scale(MM_TO_M), str(path), tolerance=1e-5, angular_tolerance=0.1)
+    return trimesh.load_mesh(path)
+
+
+def test_head_shell_walls_mass_and_sightline(exported):
+    out, props = exported
+    head = props["parts"]["head"]
+    mesh = trimesh.load_mesh(out / "head.stl")
+    assert mesh.is_watertight and mesh.is_winding_consistent and mesh.volume > 0
+    assert head["min_wall_mm"] >= MIN_WALL_MM
+    assert head["min_wall_mm"] == pytest.approx(HEAD_SHELL_WALL_MM, abs=0.05)  # ~1.80 mm offset
+    assert head["mass_kg"] * 1e3 <= 80.0
+    ok, msg = cad_check.check_head_cam(mesh)
+    assert ok and "0/169" in msg, msg
+    ok, msg = cad_check.check_keepouts("head", head, mesh)
+    assert ok and msg.startswith("head: min keepout clearance 0.80 mm"), msg
+    # speaker_3w sits at 0.7999999 mm after tessellation: allow 1 um below the 0.80 mm design.
+    pts = cad_check._surface_points(mesh)
+    clear_mm = {
+        ko["name"]: 1e3
+        * float(cad_check._box_sdf(pts, np.asarray(ko["center_m"]), np.asarray(ko["size_m"])).min())
+        for ko in head["keepouts"]
+    }
+    assert set(clear_mm) == {"mg90s_left", "mg90s_right", "camera_module", "mems_mic_x2",
+                             "speaker_3w"}
+    assert min(clear_mm.values()) >= 0.80 - 1e-3, clear_mm
+
+
+def test_beak_clears_camera_before_final_pyramid_cut(tmp_path):
+    """The bill alone (no boolean cut applied) is outside the head_cam cone and margin pyramid."""
+    beak = sensory_head._outer_beak()
+    assert beak.is_valid and len(beak.solids()) == 1
+    mesh = _mesh_m(beak, tmp_path, "beak")
+    assert mesh.is_watertight
+    ok, msg = cad_check.check_head_cam(mesh)
+    assert ok and "0/169" in msg, msg
+    overlap = beak & sensory_head._cam_margin_pyramid()
+    assert overlap.volume == pytest.approx(0.0, abs=1e-9)
+    # The beak protrudes past the dome below the lens axis: it is the head's front-most feature.
+    bb, head_bb = beak.bounding_box(), build_sensory_head().bounding_box()
+    assert bb.max.X == pytest.approx(head_bb.max.X, abs=1e-3)
+    assert bb.max.X > sensory_head.DOME_FRONT_X_MM
+    assert bb.max.Z < 1e3 * cad_check.HEAD_CAM_M[2]
+
+
+def test_margin_pyramid_contains_camera_cone():
+    """Every +-30 deg ray (sampled to 60 mm) lies inside the pyramid cut from the head."""
+    pyramid = sensory_head._cam_margin_pyramid()
+    cam_mm = 1e3 * cad_check.HEAD_CAM_M
+    for yaw in np.radians([-30.0, 0.0, 30.0]):
+        for pitch in np.radians([-30.0, 0.0, 30.0]):
+            d = np.array([np.cos(pitch) * np.cos(yaw), np.cos(pitch) * np.sin(yaw), np.sin(pitch)])
+            for t in (5.0, 30.0, 60.0):
+                assert pyramid.is_inside(bd.Vector(*(cam_mm + t * d))), (yaw, pitch, t)

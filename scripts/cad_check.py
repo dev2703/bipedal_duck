@@ -18,6 +18,7 @@ import trimesh
 from trimesh.proximity import closest_point, signed_distance
 
 from cad.export import measure_min_wall_mm
+from cad.params import HEAD_CAM_ORIGIN_MM
 from sim.cad_payload import MASS_PROPS_PATH, PARTS, build_cad_model, load_mass_props
 from sim.duck import build_model
 from sim.hal import SimHAL
@@ -27,8 +28,8 @@ ROOT = Path(__file__).resolve().parents[1]
 N_SAMPLES, N_WALL_SAMPLES, BOX_GRID_N = 2000, 20_000, 5
 WALL_DECLARED_TOL_MM, MIN_WALL_MM = 0.05, 1.2
 MIN_CLEARANCE_M, HEAD_TARGET_G, PRINTED_G_TOL = 0.5e-3, 80.0, 0.02
-HEAD_CAM_M, HEAD_CAM_HALF_FOV_DEG = np.array([0.07, 0.0, 0.02]), 30.0
-EDGE_ELECTRONICS = ("5v_5a_buck", "holdup_caps_2x3300uF")
+HEAD_CAM_M, HEAD_CAM_HALF_FOV_DEG = np.asarray(HEAD_CAM_ORIGIN_MM) * 1e-3, 30.0
+EDGE_ELECTRONICS = ("duck_carrier_pcb", "holdup_caps_7x1000uF")
 TRUNK_INTERIOR = np.array([[-0.114, -0.050, -0.035], [0.036, 0.050, 0.108]])
 SPDX = re.compile(r"SPDX-License-Identifier:\s*([A-Za-z0-9.\-+]+)")
 LICENSE_TITLES = {

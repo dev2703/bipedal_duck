@@ -54,8 +54,19 @@ def _splat(model: mujoco.MjModel, data: mujoco.MjData) -> np.ndarray:
     return img
 
 
+def _style_shells(model: mujoco.MjModel) -> None:
+    """Apply a warm white head / golden-duck chassis contrast finish to visual shells."""
+    for g in range(model.ngeom):
+        name = mujoco.mj_id2name(model, mujoco.mjtObj.mjOBJ_GEOM, g) or ""
+        if name == "head_shell":
+            model.geom_rgba[g] = (0.96, 0.94, 0.89, 1.0)
+        elif name.startswith("torso_") and name.endswith("_shell"):
+            model.geom_rgba[g] = (0.95, 0.76, 0.20, 1.0)
+
+
 def render(model: mujoco.MjModel) -> tuple[np.ndarray, str]:
     """Return ``((HEIGHT, WIDTH, 3) uint8 image, renderer)``: ``"opengl"`` or ``"numpy-splat"``."""
+    _style_shells(model)
     data = mujoco.MjData(model)
     mujoco.mj_forward(model, data)
     model.vis.global_.offwidth = max(model.vis.global_.offwidth, WIDTH)

@@ -1,10 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Parametric torso electronics cradle supporting Pi Zero 2W (Base) and Pi 5 (Edge).
+"""Parametric torso electronics mounting plate supporting Pi Zero 2W (Base) and Pi 5 (Edge).
 
-One clean-room ``build123d`` cradle accommodates both M2.5 mounting patterns (centered
-``58 x 23 mm`` for Pi Zero 2W and asymmetric ``58 x 49 mm`` for Pi 5 + active cooler), plus
-raised end-pockets for the 5 V buck converter and 2 x 3300 uF holdup capacitors. Authored in
-millimetres in the ``trunk_assembly`` world zero-pose frame.
+One clean-room ``build123d`` mounting plate accommodates both M2.5 mounting patterns (centered
+``58 x 23 mm`` for Pi Zero 2W and asymmetric ``58 x 49 mm`` for Pi 5 + active cooler). The
+``duck_carrier`` PCB mounts above the compute stack on M2.5 standoffs at ``z_bottom = 30.0 mm``.
+Authored in millimetres in the ``trunk_assembly`` world zero-pose frame.
 """
 
 from typing import Literal
@@ -18,31 +18,17 @@ from cad.params import (
     BAY_PLATE_Y_MM,
     BAY_PLATE_Z_MM,
     M25_HOLE_DIA_MM,
-    PI5_HOLE_OFFSET_Y_MM,
-    PI5_HOLE_SPAN_XY_MM,
+    PI5_HOLES_TRUNK_MM,
     STANDOFF_HEIGHT_MM,
     STANDOFF_OD_MM,
-    TRAY_LIP_Z_MM,
-    TRAY_X_SPAN_MM,
-    TRAY_Y_INWARD_MM,
-    TRAY_Z_BOTTOM_MM,
-    WALL_THICK_MM,
-    ZERO2W_HOLE_SPAN_XY_MM,
+    ZERO2W_HOLES_TRUNK_MM,
 )
 
 PARENT_BODY = "trunk_assembly"
 
-
-def _hole_grid(
-    cx: float, cy: float, span_xy: tuple[float, float]
-) -> tuple[tuple[float, float], ...]:
-    dx, dy = span_xy[0] / 2.0, span_xy[1] / 2.0
-    return tuple((cx + sx * dx, cy + sy * dy) for sx in (-1.0, 1.0) for sy in (-1.0, 1.0))
-
-
 HOLE_PATTERNS_MM: dict[str, tuple[tuple[float, float], ...]] = {
-    "zero2w_58x23": _hole_grid(BAY_CENTER_X_MM, 0.0, ZERO2W_HOLE_SPAN_XY_MM),
-    "pi5_58x49": _hole_grid(BAY_CENTER_X_MM, PI5_HOLE_OFFSET_Y_MM, PI5_HOLE_SPAN_XY_MM),
+    "zero2w_58x23": ZERO2W_HOLES_TRUNK_MM,
+    "pi5_58x49": PI5_HOLES_TRUNK_MM,
 }
 
 
@@ -55,12 +41,13 @@ def _box_at(x0: float, x1: float, y0: float, y1: float, z0: float, z1: float) ->
 
 def _build_cradle() -> bd.Part:
     """Construct the shared dual-pattern torso bay solid once."""
+    # Plate sits inside clear ODM trunk cavity x in [-104, -40] with >= 1.6 mm plate clearance.
     cx = BAY_CENTER_X_MM
     x0, x1 = cx - BAY_PLATE_X_MM / 2.0, cx + BAY_PLATE_X_MM / 2.0
     y0, y1 = -BAY_PLATE_Y_MM / 2.0, BAY_PLATE_Y_MM / 2.0
     z0 = BAY_BASE_Z_MM
     z_plate_top = z0 + BAY_PLATE_Z_MM
-    z_standoff_top = z_plate_top + STANDOFF_HEIGHT_MM
+    z_standoff_top = z_plate_top + STANDOFF_HEIGHT_MM  # standoff top at z = -4.0 mm
 
     # Main mounting plate with central weight-relief slot clear of all standoffs.
     part = _box_at(x0, x1, y0, y1, z0, z_plate_top)
@@ -72,26 +59,6 @@ def _build_cradle() -> bd.Part:
         part += bd.Pos(hx, hy, z_plate_top + STANDOFF_HEIGHT_MM / 2.0) * bd.Cylinder(
             STANDOFF_OD_MM / 2.0, STANDOFF_HEIGHT_MM
         )
-
-    # Twin end-walls and raised pocket trays for the 5 V buck (-Y) and holdup caps (+Y).
-    tx0, tx1 = cx - TRAY_X_SPAN_MM / 2.0, cx + TRAY_X_SPAN_MM / 2.0
-    z_tray_top = TRAY_Z_BOTTOM_MM + WALL_THICK_MM
-    z_lip_top = z_tray_top + TRAY_LIP_Z_MM
-    for sign in (-1.0, 1.0):
-        ey0, ey1 = (y0, y0 + WALL_THICK_MM) if sign < 0 else (y1 - WALL_THICK_MM, y1)
-        py0, py1 = (y0, -TRAY_Y_INWARD_MM) if sign < 0 else (TRAY_Y_INWARD_MM, y1)
-        iy0, iy1 = (
-            (-TRAY_Y_INWARD_MM - WALL_THICK_MM, -TRAY_Y_INWARD_MM)
-            if sign < 0
-            else (TRAY_Y_INWARD_MM, TRAY_Y_INWARD_MM + WALL_THICK_MM)
-        )
-        part += _box_at(tx0, tx1, ey0, ey1, z_plate_top, TRAY_Z_BOTTOM_MM)
-        part += _box_at(tx0, tx1, py0, py1, TRAY_Z_BOTTOM_MM, z_tray_top)
-        # Perimeter retaining lips leaving >= 1.6 mm lateral clearance around pocket keep-outs.
-        part += _box_at(tx0, tx1, ey0, ey1, z_tray_top, z_lip_top)
-        part += _box_at(tx0, tx1, iy0, iy1, z_tray_top, z_lip_top)
-        part += _box_at(tx0, tx0 + WALL_THICK_MM, py0, py1, z_tray_top, z_lip_top)
-        part += _box_at(tx1 - WALL_THICK_MM, tx1, py0, py1, z_tray_top, z_lip_top)
 
     # Drill all 8 M2.5 mounting holes last so cylindrical faces remain crisp for inspection.
     total_h = z_standoff_top - z0 + 1.0

@@ -7,7 +7,8 @@ and scaled by ``MM_TO_M = 0.001`` for STL/MJCF export.
 """
 
 from dataclasses import dataclass, replace
-from typing import Literal
+from math import hypot
+from typing import Literal, NamedTuple
 
 PLA_DENSITY_G_CM3 = 1.24
 PLA_DENSITY_KG_M3 = PLA_DENSITY_G_CM3 * 1000.0
@@ -23,28 +24,154 @@ BAY_BASE_Z_MM = -10.5
 STANDOFF_HEIGHT_MM = 4.1  # top of standoffs at z = -4.0 mm
 STANDOFF_OD_MM = 6.8
 M25_HOLE_DIA_MM = 2.7
-WALL_THICK_MM = 2.2
 
 # M2.5 mounting patterns (85/65 mm long PCB axis along Y, 56/30 mm short PCB axis along X).
 ZERO2W_HOLE_SPAN_XY_MM = (23.0, 58.0)
 PI5_HOLE_SPAN_XY_MM = (49.0, 58.0)
 PI5_HOLE_OFFSET_Y_MM = -10.0
 
-# Upper accessory pocket trays above the Pi 5 + cooler envelope (top z = +23.8 mm -> +25.0 mm tray).
-TRAY_Z_BOTTOM_MM = 25.0
-TRAY_X_SPAN_MM = 38.0
-TRAY_Y_INWARD_MM = 18.0
-TRAY_LIP_Z_MM = 4.8
+
+def hole_grid(
+    cx: float, cy: float, span_xy: tuple[float, float]
+) -> tuple[tuple[float, float], ...]:
+    """Return the 4-corner ``(cx +- dx, cy +- dy)`` mounting hole pattern in mm."""
+    dx, dy = span_xy[0] / 2.0, span_xy[1] / 2.0
+    return tuple((cx + sx * dx, cy + sy * dy) for sx in (-1.0, 1.0) for sy in (-1.0, 1.0))
+
+
+PI5_HOLES_TRUNK_MM: tuple[tuple[float, float], ...] = hole_grid(
+    BAY_CENTER_X_MM, PI5_HOLE_OFFSET_Y_MM, PI5_HOLE_SPAN_XY_MM
+)
+ZERO2W_HOLES_TRUNK_MM: tuple[tuple[float, float], ...] = hole_grid(
+    BAY_CENTER_X_MM, 0.0, ZERO2W_HOLE_SPAN_XY_MM
+)
+
+# Carrier PCB (duck_carrier): mounts on M2.5 standoffs above compute stack (z_bottom = 30.0 mm).
+CARRIER_PCB_X_MM = 60.0
+CARRIER_PCB_Y_MM = 88.0
+CARRIER_PCB_Z_MM = 1.6
+CARRIER_PCB_CORNER_R_MM = 2.0
+CARRIER_PCB_Z_BOTTOM_MM = 30.0
+CARRIER_PCB_ORIGIN_TRUNK_MM = (-102.0, 44.0)
+
+
+def trunk_to_pcb_mm(x: float, y: float) -> tuple[float, float]:
+    """Convert trunk zero-pose ``(x, y)`` mm to ``duck_carrier`` PCB mm (``+X=+x, +Y=-y``)."""
+    ox, oy = CARRIER_PCB_ORIGIN_TRUNK_MM
+    return (x - ox, oy - y)
+
+
+def pcb_to_trunk_mm(px: float, py: float) -> tuple[float, float]:
+    """Convert ``duck_carrier`` PCB ``(px, py)`` mm to trunk zero-pose ``(x, y)`` mm."""
+    ox, oy = CARRIER_PCB_ORIGIN_TRUNK_MM
+    return (ox + px, oy - py)
+
+
+CARRIER_PCB_HOLES_MM: tuple[tuple[float, float], ...] = tuple(
+    trunk_to_pcb_mm(hx, hy) for hx, hy in PI5_HOLES_TRUNK_MM
+)
+
+_PCB_CORNER0_MM = pcb_to_trunk_mm(0.0, 0.0)
+_PCB_CORNER1_MM = pcb_to_trunk_mm(CARRIER_PCB_X_MM, CARRIER_PCB_Y_MM)
+_CARRIER_PCB_X_TRUNK_MM = (
+    min(_PCB_CORNER0_MM[0], _PCB_CORNER1_MM[0]),
+    max(_PCB_CORNER0_MM[0], _PCB_CORNER1_MM[0]),
+)
+_CARRIER_PCB_Y_TRUNK_MM = (
+    min(_PCB_CORNER0_MM[1], _PCB_CORNER1_MM[1]),
+    max(_PCB_CORNER0_MM[1], _PCB_CORNER1_MM[1]),
+)
+
+
+class CarrierZone(NamedTuple):
+    """Canonical carrier PCB component/keep-out zone in trunk zero-pose mm."""
+
+    x_mm: tuple[float, float]
+    y_mm: tuple[float, float]
+    z_mm: tuple[float, float]
+    mass_g: float
+    refs: tuple[str, ...]
+
+
+# ODM-verified, zero-overlap carrier zones; masses/envelopes include fit margin (est.).
+CARRIER_ZONES: dict[str, CarrierZone] = {
+    "k_estop_relay": CarrierZone(
+        (-101.0, -70.0), (27.0, 43.0), (31.6, 55.5), 22.0, ("K_ESTOP",)
+    ),  # HF161F/05-HT 30 A 30.4x15.9x23.3 mm (est.)
+    "bno085": CarrierZone(
+        (-68.5, -43.0), (23.3, 43.8), (31.6, 39.6), 3.0, ("U_BNO085",)
+    ),  # Adafruit 4754 25.5x20.5 mm (est.)
+    "pico2": CarrierZone(
+        (-94.0, -43.0), (-10.5, 10.5), (31.6, 39.6), 4.0, ("U_PICO2",)
+    ),  # Raspberry Pi Pico 2 51x21 mm (est.)
+    "holdup_caps_7x1000uF": CarrierZone(
+        (-92.5, -48.5),
+        (-35.2, -14.2),
+        (31.6, 42.1),
+        10.5,
+        tuple(f"C_HOLD_{i}" for i in range(1, 8)),
+    ),  # 7x 10x10.2 mm caps (est.)
+    "j_batt_xt60": CarrierZone(
+        (-91.5, -75.5), (-43.8, -35.6), (31.6, 48.6), 4.0, ("J_BATT",)
+    ),  # vertical XT60-M 15.5x8.1x16.5 mm (est.)
+    "f_main_clip": CarrierZone(
+        (-75.0, -60.5), (-43.5, -36.0), (31.6, 45.5), 3.0, ("F_MAIN",)
+    ),  # Keystone 3568 mini blade fuse (est.)
+    "carrier_low_parts": CarrierZone(
+        (-91.5, -52.5), (11.5, 22.5), (31.6, 39.6), 10.0, ()
+    ),  # low SMT/connector corridor clear of holes >= 5 mm (est.)
+}
+
+
+def zone_pcb_rect(name: str) -> tuple[float, float, float, float]:
+    """Convert ``CARRIER_ZONES[name]`` to clipped ``(x0, y0, x1, y1)`` in PCB mm."""
+    zone = CARRIER_ZONES[name]
+    p0 = trunk_to_pcb_mm(zone.x_mm[0], zone.y_mm[0])
+    p1 = trunk_to_pcb_mm(zone.x_mm[1], zone.y_mm[1])
+    return (
+        max(0.0, min(p0[0], p1[0])),
+        max(0.0, min(p0[1], p1[1])),
+        min(CARRIER_PCB_X_MM, max(p0[0], p1[0])),
+        min(CARRIER_PCB_Y_MM, max(p0[1], p1[1])),
+    )
+
+
+def _validate_carrier_layout() -> None:
+    bx0, bx1 = _CARRIER_PCB_X_TRUNK_MM
+    by0, by1 = _CARRIER_PCB_Y_TRUNK_MM
+    min_hole_clear = STANDOFF_OD_MM / 2.0
+    items = list(CARRIER_ZONES.items())
+    for name, zone in items:
+        x0, x1 = zone.x_mm
+        y0, y1 = zone.y_mm
+        if not (bx0 <= x0 < x1 <= bx1 and by0 <= y0 < y1 <= by1):
+            raise ValueError(f"Carrier zone {name!r} outside PCB bounds: {zone.x_mm}, {zone.y_mm}")
+        for hx, hy in PI5_HOLES_TRUNK_MM:
+            dist = hypot(max(x0 - hx, 0.0, hx - x1), max(y0 - hy, 0.0, hy - y1))
+            if dist < min_hole_clear:
+                raise ValueError(
+                    f"Carrier zone {name!r} clears hole ({hx}, {hy}) by {dist:.2f} mm "
+                    f"(< {min_hole_clear:.2f} mm)"
+                )
+    for i, (name_a, a) in enumerate(items):
+        for name_b, b in items[i + 1 :]:
+            gap_x = max(a.x_mm[0] - b.x_mm[1], b.x_mm[0] - a.x_mm[1])
+            gap_y = max(a.y_mm[0] - b.y_mm[1], b.y_mm[0] - a.y_mm[1])
+            if max(gap_x, gap_y) <= 0.0:
+                raise ValueError(f"Carrier zones {name_a!r} and {name_b!r} overlap/touch in XY")
+
+
+_validate_carrier_layout()
 
 # Sensory head forward of ODM head/head_roll_mount (max x = +59.05 mm) with >= 1.15 mm clearance.
 HEAD_COWL_X0_MM = 60.2
-HEAD_COWL_X1_MM = 87.0
-HEAD_COWL_WIDTH_Y_MM = 96.0
-HEAD_COWL_HEIGHT_Z_MM = 52.0
-HEAD_COWL_RADIUS_MM = 6.0
+HEAD_COWL_X1_MM = 101.5492
+HEAD_COWL_WIDTH_Y_MM = 100.0
+HEAD_COWL_HEIGHT_Z_MM = 64.84
 HEAD_CENTER_X_MM = (HEAD_COWL_X0_MM + HEAD_COWL_X1_MM) / 2.0
-HEAD_CENTER_Z_MM = 20.0
+HEAD_CENTER_Z_MM = 20.38
 HEAD_SHELL_WALL_MM = 1.8
+HEAD_CAM_ORIGIN_MM = (70.0, 0.0, 20.0)
 HEAD_SPEAKER_CENTER_MM = (72.0, 0.0, 2.0)
 HEAD_MICS_X_MM = 74.0
 HEAD_MICS_Y_MM = 22.0
@@ -114,11 +241,40 @@ def _s(
     return ComponentSpec(name, mass_g, size_m, _m(*center_mm), group, True, printed, keepout)
 
 
+def _box_spec(
+    name: str,
+    mass_g: float,
+    x_mm: tuple[float, float],
+    y_mm: tuple[float, float],
+    z_mm: tuple[float, float],
+    group: ComponentGroup = "electronics",
+    *,
+    keepout: bool = True,
+) -> ComponentSpec:
+    """Build a ComponentSpec from inclusive trunk zero-pose ``[min, max]`` mm spans."""
+    return _s(
+        name,
+        mass_g,
+        _m(x_mm[1] - x_mm[0], y_mm[1] - y_mm[0], z_mm[1] - z_mm[0]),
+        ((x_mm[0] + x_mm[1]) / 2.0, (y_mm[0] + y_mm[1]) / 2.0, (z_mm[0] + z_mm[1]) / 2.0),
+        group,
+        keepout=keepout,
+    )
+
+
 _BX = BAY_CENTER_X_MM
-_CRADLE_H_MM = TRAY_Z_BOTTOM_MM + WALL_THICK_MM + TRAY_LIP_Z_MM - BAY_BASE_Z_MM
+_CRADLE_H_MM = BAY_PLATE_Z_MM + STANDOFF_HEIGHT_MM
 _CRADLE_Z_MM = BAY_BASE_Z_MM + _CRADLE_H_MM / 2.0
-_TY = (TRAY_Y_INWARD_MM + WALL_THICK_MM + BAY_PLATE_Y_MM / 2.0 - WALL_THICK_MM) / 2.0
-_TZ = TRAY_Z_BOTTOM_MM + WALL_THICK_MM + 0.8
+_CRADLE_TOP_Z_MM = BAY_BASE_Z_MM + _CRADLE_H_MM  # -4.0 mm
+_STANDOFF_R_MM = STANDOFF_OD_MM / 2.0
+_LID_X_MM = (
+    min(h[0] for h in PI5_HOLES_TRUNK_MM) - _STANDOFF_R_MM,
+    max(h[0] for h in PI5_HOLES_TRUNK_MM) + _STANDOFF_R_MM,
+)
+_LID_Y_MM = (
+    min(h[1] for h in PI5_HOLES_TRUNK_MM) - _STANDOFF_R_MM,
+    max(h[1] for h in PI5_HOLES_TRUNK_MM) + _STANDOFF_R_MM,
+)
 
 _TORSO_CRADLE = _s(
     "cradle",
@@ -130,19 +286,62 @@ _TORSO_CRADLE = _s(
     keepout=False,
 )
 
+
+def _zone_spec(name: str, group: ComponentGroup = "electronics") -> ComponentSpec:
+    """Build a ComponentSpec directly from ``CARRIER_ZONES[name]``."""
+    zone = CARRIER_ZONES[name]
+    return _box_spec(name, zone.mass_g, zone.x_mm, zone.y_mm, zone.z_mm, group)
+
+
+def _lid_standoffs(z_bottom_mm: float) -> ComponentSpec:
+    """Build SKU-specific M2.5 lid standoff spec spanning up to ``CARRIER_PCB_Z_BOTTOM_MM``."""
+    return _box_spec(
+        "lid_standoffs",
+        6.0,
+        _LID_X_MM,
+        _LID_Y_MM,
+        (z_bottom_mm, CARRIER_PCB_Z_BOTTOM_MM),
+        "fastener",
+        keepout=False,
+    )
+
+
+_CARRIER_COMMON: tuple[ComponentSpec, ...] = (
+    _box_spec(
+        "duck_carrier_pcb",
+        27.0,  # 4-layer FR4 + connectors (est.)
+        _CARRIER_PCB_X_TRUNK_MM,
+        _CARRIER_PCB_Y_TRUNK_MM,
+        (CARRIER_PCB_Z_BOTTOM_MM, CARRIER_PCB_Z_BOTTOM_MM + CARRIER_PCB_Z_MM),
+    ),
+    *(
+        _zone_spec(name)
+        for name in (
+            "carrier_low_parts",
+            "k_estop_relay",
+            "bno085",
+            "pico2",
+            "j_batt_xt60",
+            "f_main_clip",
+        )
+    ),
+)
+
 TORSO_SPECS: dict[Literal["base", "edge"], tuple[ComponentSpec, ...]] = {
     "base": (
         _TORSO_CRADLE,
         _s("pi_zero_2w", 10.0, (0.030, 0.065, 0.008), (_BX, 0.0, 0.8)),
-        _s("5v_buck", 8.0, (0.028, 0.018, 0.010), (_BX, -_TY, _TZ + 5.0)),
+        *_CARRIER_COMMON,
+        _lid_standoffs(_CRADLE_TOP_Z_MM),
         _s("fasteners", 3.0, (0.023, 0.058, 0.006), (_BX, 0.0, -6.0), "fastener", keepout=False),
     ),
     "edge": (
         _TORSO_CRADLE,
         _s("pi5_4gb", 46.0, (0.056, 0.085, 0.012), (_BX, 0.0, 2.8)),
         _s("active_cooler", 14.0, (0.042, 0.064, 0.015), (_BX, 0.0, 16.3)),
-        _s("5v_5a_buck", 12.0, (0.030, 0.020, 0.010), (_BX, -_TY, _TZ + 5.0)),
-        _s("holdup_caps_2x3300uF", 4.0, (0.026, 0.020, 0.012), (_BX, _TY, _TZ + 6.0)),
+        *_CARRIER_COMMON,
+        _zone_spec("holdup_caps_7x1000uF"),
+        _lid_standoffs(_CRADLE_TOP_Z_MM + 1.6),  # sits on 1.6 mm Pi 5 PCB above -4.0 mm cradle
         _s(
             "fasteners",
             3.0,
