@@ -9,12 +9,23 @@ from typing import Literal
 import mujoco
 import numpy as np
 
-from sim.hal import JOINTS, STALL_NM
+from sim.hal import (
+    CROUCH_POSE as CROUCH_POSE,
+)
+from sim.hal import (
+    JOINTS,
+    STALL_NM,
+    ramp_factor,
+    require_real,
+    require_vec,
+)
+from sim.hal import (
+    RAMP_S as RAMP_S,
+)
 from sim.inertia import box_inertia, validated_inertia
 
 SCENE_PATH = Path(__file__).resolve().parents[1] / "third_party/open_duck_mini_v2/scene.xml"
 INIT_Z = 0.195
-RAMP_S = 0.5
 # Payload frame convention: positions (offset from the parent body origin) and box extents are
 # expressed in the WORLD frame at the zero pose (qpos0, all joints 0; +x forward, +z up), not in
 # the parent body's local frame. head_assembly's local frame is rotated relative to world.
@@ -22,15 +33,6 @@ TRUNK_PAYLOAD_POS = (-0.04, 0.0, 0.02)
 TRUNK_PAYLOAD_DIMS = (0.06, 0.06, 0.02)
 HEAD_PAYLOAD_POS = (0.04, 0.0, 0.02)
 HEAD_PAYLOAD_DIMS = (0.03, 0.05, 0.05)
-# Symmetric logical pose in HAL space (SimHAL handles right_hip_pitch sign flip).
-CROUCH_POSE: dict[str, float] = {
-    "left_hip_pitch": -0.35,
-    "right_hip_pitch": -0.35,
-    "left_knee": 0.70,
-    "right_knee": 0.70,
-    "left_ankle": -0.35,
-    "right_ankle": -0.35,
-}
 
 
 def _snap(rot: np.ndarray, tol: float = 1e-9) -> np.ndarray:
@@ -102,35 +104,29 @@ def build_model(
     """
     if mode not in ("motor", "position"):
         raise ValueError(f"Unsupported mode: {mode}")
-    if (
-        not (math.isfinite(trunk_delta_kg) and math.isfinite(head_delta_kg))
-        or trunk_delta_kg < 0
-        or head_delta_kg < 0
-    ):
-        raise ValueError("Payload deltas must be finite and >= 0")
-    for pos in (trunk_payload_pos, head_payload_pos):
-        if len(pos) != 3 or not all(math.isfinite(v) for v in pos):
-            raise ValueError("Payload positions must be 3 finite values")
-    inertias = {
-        name: None if inertia is None else _payload_inertia(arg, inertia, delta)
-        for name, arg, inertia, delta in (
-            ("trunk_assembly", "trunk_payload_inertia", trunk_payload_inertia, trunk_delta_kg),
-            ("head_assembly", "head_payload_inertia", head_payload_inertia, head_delta_kg),
-        )
-    }
+    require_real(trunk_delta_kg, "trunk_delta_kg", lo=0.0)
+    require_real(head_delta_kg, "head_delta_kg", lo=0.0)
+    requested = (
+        ("trunk_assembly", "trunk_payload", trunk_delta_kg, trunk_payload_pos,
+         TRUNK_PAYLOAD_DIMS, trunk_payload_inertia),
+        ("head_assembly", "head_payload", head_delta_kg, head_payload_pos,
+         HEAD_PAYLOAD_DIMS, head_payload_inertia),
+    )
+    payloads = {}
+    for parent, name, mass_kg, pos, dims, inertia in requested:
+        require_vec(pos, 3, f"{name}_pos")
+        if inertia is not None:
+            inertia = _payload_inertia(f"{name}_inertia", inertia, mass_kg)
+        payloads[parent] = (name, mass_kg, pos, dims, inertia)
     spec = mujoco.MjSpec.from_file(str(SCENE_PATH))
-    payloads = {
-        "trunk_assembly": ("trunk_payload", trunk_delta_kg, trunk_payload_pos, TRUNK_PAYLOAD_DIMS),
-        "head_assembly": ("head_payload", head_delta_kg, head_payload_pos, HEAD_PAYLOAD_DIMS),
-    }
     rots = zero_pose_rotations(spec, list(payloads)) if trunk_delta_kg or head_delta_kg else {}
     for body in spec.bodies:
         if body.name == "base":
             body.pos[2] = INIT_Z
         elif cfg := payloads.get(body.name):
-            name, mass_kg, pos, dims = cfg
+            name, mass_kg, pos, dims, inertia = cfg
             if mass_kg > 0:
-                _add_payload(body, name, mass_kg, pos, dims, rots[body.name], inertias[body.name])
+                _add_payload(body, name, mass_kg, pos, dims, rots[body.name], inertia)
     for act in spec.actuators:
         stall = STALL_NM[act.name]
         act.forcelimited = True
@@ -150,7 +146,7 @@ def build_model(
 
 def standing_targets(t: float, head_override: dict[str, float] | None = None) -> dict[str, float]:
     """Return full 16-joint logical targets for crouched stance and head motion."""
-    ramp = min(1.0, t / RAMP_S)
+    ramp = ramp_factor(t)
     targets = {j: CROUCH_POSE.get(j, 0.0) * ramp for j in JOINTS}
     if head_override is not None:
         targets.update(head_override)

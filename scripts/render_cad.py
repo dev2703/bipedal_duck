@@ -3,9 +3,9 @@
 
     python -m scripts.render_cad [--mass-props cad/out/mass_props.json] [--sku edge] [--out ...]
 
-Uses ``mujoco.Renderer`` (OpenGL) and writes ``--out``. If no GL context is available it falls
-back, loudly on stderr, to a pure-numpy orthographic point splat written next to it as
-``<stem>_fallback.png``, so the fallback never overwrites a real GL render.
+Uses ``mujoco.Renderer`` (OpenGL); if no GL context is available it falls back on stderr to a
+pure-numpy orthographic point splat written next to it as ``<stem>_fallback.png``, so a
+tracked ``hero.png`` is never overwritten.
 """
 
 import argparse
@@ -28,11 +28,9 @@ def _splat(model: mujoco.MjModel, data: mujoco.MjData) -> np.ndarray:
     pts, cols = [], []
     for g in np.flatnonzero(model.geom_type == mujoco.mjtGeom.mjGEOM_MESH):
         mid = model.geom_dataid[g]
-        adr = model.mesh_vertadr[mid]
+        adr, fadr = model.mesh_vertadr[mid], model.mesh_faceadr[mid]
         verts = model.mesh_vert[adr : adr + model.mesh_vertnum[mid]]
-        fadr = model.mesh_faceadr[mid]
-        tri = verts[model.mesh_face[fadr : fadr + model.mesh_facenum[mid]]]  # (F, 3, 3)
-        # vertices + triangle centroids + edge midpoints: dense enough to read as a surface
+        tri = verts[model.mesh_face[fadr : fadr + model.mesh_facenum[mid]]]
         mids = (tri + np.roll(tri, 1, axis=1)).reshape(-1, 3) / 2
         verts = np.concatenate([verts, tri.mean(1), mids])
         pts.append(verts @ data.geom_xmat[g].reshape(3, 3).T + data.geom_xpos[g])
@@ -42,20 +40,17 @@ def _splat(model: mujoco.MjModel, data: mujoco.MjData) -> np.ndarray:
     view = np.array([np.cos(el) * np.cos(az), np.cos(el) * np.sin(az), np.sin(el)])
     right = np.cross(view, [0.0, 0.0, 1.0])
     right /= np.linalg.norm(right)
-    up = np.cross(right, view)
-    center = pts.mean(axis=0)
-    rel = pts - center
-    x, y, depth = rel @ right, rel @ up, rel @ view
+    rel = pts - pts.mean(axis=0)
+    x, y, depth = rel @ right, rel @ np.cross(right, view), rel @ view
     scale = 0.42 * HEIGHT / np.abs(np.concatenate([x, y])).max()
-    px = (WIDTH / 2 + x * scale).astype(int)
-    py = (HEIGHT / 2 - y * scale).astype(int)
+    px, py = (WIDTH / 2 + x * scale).astype(int), (HEIGHT / 2 - y * scale).astype(int)
     shade = 0.55 + 0.45 * (depth.max() - depth) / max(float(np.ptp(depth)), 1e-9)
-    order = np.argsort(-depth)  # far first, near last (last write wins)
+    order = np.argsort(-depth)
     img = np.full((HEIGHT, WIDTH, 3), 245, dtype=np.uint8)
+    rgb = (255 * cols[order] * shade[order, None]).astype(np.uint8)
     for dx in (0, 1):
         for dy in (0, 1):
-            ix, iy = np.clip(px[order] + dx, 0, WIDTH - 1), np.clip(py[order] + dy, 0, HEIGHT - 1)
-            img[iy, ix] = (255 * cols[order] * shade[order, None]).astype(np.uint8)
+            img[np.clip(py[order] + dy, 0, HEIGHT - 1), np.clip(px[order] + dx, 0, WIDTH - 1)] = rgb
     return img
 
 
@@ -72,7 +67,7 @@ def render(model: mujoco.MjModel) -> tuple[np.ndarray, str]:
         with mujoco.Renderer(model, HEIGHT, WIDTH) as renderer:
             renderer.update_scene(data, camera=cam)
             return renderer.render(), "opengl"
-    except (mujoco.FatalError, RuntimeError, OSError) as exc:  # headless / no GL context
+    except (mujoco.FatalError, RuntimeError, OSError) as exc:
         print(f"warning: GL render unavailable ({exc!r}); using numpy fallback", file=sys.stderr)
         return _splat(model, data), "numpy-splat"
 

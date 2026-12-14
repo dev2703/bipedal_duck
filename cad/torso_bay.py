@@ -28,29 +28,21 @@ from cad.params import (
     TRAY_Z_BOTTOM_MM,
     WALL_THICK_MM,
     ZERO2W_HOLE_SPAN_XY_MM,
-    KeepoutBox,
-    torso_keepouts,
 )
 
 PARENT_BODY = "trunk_assembly"
 
+
+def _hole_grid(
+    cx: float, cy: float, span_xy: tuple[float, float]
+) -> tuple[tuple[float, float], ...]:
+    dx, dy = span_xy[0] / 2.0, span_xy[1] / 2.0
+    return tuple((cx + sx * dx, cy + sy * dy) for sx in (-1.0, 1.0) for sy in (-1.0, 1.0))
+
+
 HOLE_PATTERNS_MM: dict[str, tuple[tuple[float, float], ...]] = {
-    "zero2w_58x23": tuple(
-        (
-            BAY_CENTER_X_MM + sx * ZERO2W_HOLE_SPAN_XY_MM[0] / 2.0,
-            sy * ZERO2W_HOLE_SPAN_XY_MM[1] / 2.0,
-        )
-        for sx in (-1.0, 1.0)
-        for sy in (-1.0, 1.0)
-    ),
-    "pi5_58x49": tuple(
-        (
-            BAY_CENTER_X_MM + sx * PI5_HOLE_SPAN_XY_MM[0] / 2.0,
-            PI5_HOLE_OFFSET_Y_MM + sy * PI5_HOLE_SPAN_XY_MM[1] / 2.0,
-        )
-        for sx in (-1.0, 1.0)
-        for sy in (-1.0, 1.0)
-    ),
+    "zero2w_58x23": _hole_grid(BAY_CENTER_X_MM, 0.0, ZERO2W_HOLE_SPAN_XY_MM),
+    "pi5_58x49": _hole_grid(BAY_CENTER_X_MM, PI5_HOLE_OFFSET_Y_MM, PI5_HOLE_SPAN_XY_MM),
 }
 
 
@@ -87,16 +79,16 @@ def _build_cradle() -> bd.Part:
     z_lip_top = z_tray_top + TRAY_LIP_Z_MM
     for sign in (-1.0, 1.0):
         ey0, ey1 = (y0, y0 + WALL_THICK_MM) if sign < 0 else (y1 - WALL_THICK_MM, y1)
-        part += _box_at(tx0, tx1, ey0, ey1, z_plate_top, TRAY_Z_BOTTOM_MM)
         py0, py1 = (y0, -TRAY_Y_INWARD_MM) if sign < 0 else (TRAY_Y_INWARD_MM, y1)
-        part += _box_at(tx0, tx1, py0, py1, TRAY_Z_BOTTOM_MM, z_tray_top)
-        # Perimeter retaining lips leaving >= 1.6 mm lateral clearance around pocket keep-outs.
-        part += _box_at(tx0, tx1, ey0, ey1, z_tray_top, z_lip_top)
         iy0, iy1 = (
             (-TRAY_Y_INWARD_MM - WALL_THICK_MM, -TRAY_Y_INWARD_MM)
             if sign < 0
             else (TRAY_Y_INWARD_MM, TRAY_Y_INWARD_MM + WALL_THICK_MM)
         )
+        part += _box_at(tx0, tx1, ey0, ey1, z_plate_top, TRAY_Z_BOTTOM_MM)
+        part += _box_at(tx0, tx1, py0, py1, TRAY_Z_BOTTOM_MM, z_tray_top)
+        # Perimeter retaining lips leaving >= 1.6 mm lateral clearance around pocket keep-outs.
+        part += _box_at(tx0, tx1, ey0, ey1, z_tray_top, z_lip_top)
         part += _box_at(tx0, tx1, iy0, iy1, z_tray_top, z_lip_top)
         part += _box_at(tx0, tx0 + WALL_THICK_MM, py0, py1, z_tray_top, z_lip_top)
         part += _box_at(tx1 - WALL_THICK_MM, tx1, py0, py1, z_tray_top, z_lip_top)
@@ -115,8 +107,3 @@ def build_torso_bay(sku: Literal["base", "edge"] = "edge") -> bd.Part:
     if sku not in ("base", "edge"):
         raise ValueError(f"Unsupported torso sku: {sku}")
     return _build_cradle()
-
-
-def keepouts_for(sku: Literal["base", "edge"]) -> list[KeepoutBox]:
-    """Return keep-out boxes for the requested torso SKU."""
-    return torso_keepouts(sku)

@@ -1,12 +1,25 @@
 """Pytest suite for SimHAL safety guards, HeadTeleop, payloads, and standing targets."""
 
+import subprocess
+import sys
 from pathlib import Path
 
 import mujoco
+import numpy as np
 import pytest
 
 from sim.duck import SCENE_PATH, build_model, standing_targets
-from sim.hal import HEAD_JOINTS, JOINTS, MG90S_STALL_NM, STS3215_STALL_NM, SimHAL
+from sim.hal import (
+    HEAD_JOINTS,
+    JOINTS,
+    MG90S_STALL_NM,
+    RAMP_S,
+    STS3215_STALL_NM,
+    SimHAL,
+    ramp_factor,
+    require_real,
+    require_vec,
+)
 from sim.teleop import KEY_CENTER, KEY_DOWN, KEY_LEFT, KEY_RIGHT, KEY_TOGGLE, KEY_UP, HeadTeleop
 
 
@@ -236,3 +249,99 @@ def test_sim_warnings_clean_then_badqpos(
     hal.data.qpos[hal.qpos_adr[0]] = float("nan")
     hal.step(standing_targets(obs.t))
     assert hal.sim_warnings() == {"BADQPOS": 1}
+
+
+@pytest.mark.parametrize("value", [0, -3, 2.5, np.int64(4), np.uint8(7), np.float32(0.25)])
+def test_require_real_accepts_finite_reals(value: object) -> None:
+    """Verify ints, floats and numpy scalars come back as the equal Python float."""
+    out = require_real(value, "x")
+    assert type(out) is float and out == float(value)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [True, np.bool_(False), float("nan"), float("inf"), -np.inf, np.float64("nan"), 10**400]
+    + ["1.0", None, 1j],
+)
+def test_require_real_rejects_non_finite_and_non_real(value: object) -> None:
+    """Verify bools, NaN/inf, overflowing ints, strings, None and complex are rejected by name."""
+    with pytest.raises(ValueError, match="gain must be a finite real number"):
+        require_real(value, "gain")
+
+
+def test_require_real_bounds() -> None:
+    """Verify lo/hi are inclusive, gt is exclusive, and the message names the bound."""
+    assert require_real(0.0, "x", lo=0.0, hi=1.0) == 0.0
+    assert require_real(1, "x", lo=0.0, hi=1.0) == 1.0
+    assert require_real(1e-9, "x", gt=0.0) == 1e-9
+    for value, kwargs, match in (
+        (-0.1, {"lo": 0.0}, ">= 0.0"),
+        (1.1, {"hi": 1.0}, "<= 1.0"),
+        (0.0, {"gt": 0.0}, "> 0.0"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            require_real(value, "x", **kwargs)
+
+
+@pytest.mark.parametrize(
+    "values",
+    [[1, 2, 3], [0.5, -1.0, 2.0], np.array([1, 2, 3], dtype=np.uint8), np.arange(3.0)],
+)
+def test_require_vec_accepts_1d_numeric(values: object) -> None:
+    """Verify int/uint/float lists and arrays return a new float64 array of shape (n,)."""
+    out = require_vec(values, 3, "v")
+    assert out.dtype == np.float64 and out.shape == (3,)
+    assert out.tolist() == pytest.approx(list(np.asarray(values, dtype=float)))
+    assert out is not values
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        [1.0, 2.0],
+        [[1.0, 2.0, 3.0]],
+        np.zeros((3, 1)),
+        [1.0, True, 2.0],
+        [1.0, np.bool_(True), 2.0],
+        np.array([True, False, True]),
+        [1.0, None, 2.0],
+        ["1", "2", "3"],
+        [1.0, float("nan"), 2.0],
+        np.array([0.0, np.inf, 1.0]),
+        [-np.inf, 0.0, 1.0],
+    ],
+)
+def test_require_vec_rejects(values: object) -> None:
+    """Verify wrong length/shape, bools, object/str dtypes and NaN/inf are rejected by name."""
+    with pytest.raises(ValueError, match="v must be 3 finite numbers"):
+        require_vec(values, 3, "v")
+
+
+def test_ramp_factor() -> None:
+    """Verify 0 at/before t=0, linear t/RAMP_S inside the ramp, and 1 at/after RAMP_S."""
+    for t in (-1.0, 0.0):
+        assert ramp_factor(t) == 0.0
+    for frac in (0.1, 0.5, 0.9):
+        assert ramp_factor(frac * RAMP_S) == pytest.approx(frac)
+    for t in (RAMP_S, 2 * RAMP_S):
+        assert ramp_factor(t) == 1.0
+
+
+def test_hal_imports_without_mujoco() -> None:
+    """Verify `import sim.hal` and its portable contract load with mujoco blocked."""
+    names = (
+        "JOINTS CROUCH_POSE RAMP_S ramp_factor Calibration Obs require_real require_vec pack_joints"
+    )
+    code = (
+        "import sys; sys.modules['mujoco'] = None; import sim.hal as h; "
+        f"missing = [n for n in {names.split()!r} if not hasattr(h, n)]; "
+        "assert not missing, missing; assert sys.modules['mujoco'] is None; "
+        "h.pack_joints(dict.fromkeys(h.JOINTS, 0.0)); h.Calibration.from_overrides()"
+    )
+    run = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=Path(__file__).resolve().parents[1],
+        capture_output=True,
+        text=True,
+    )
+    assert run.returncode == 0, run.stderr
