@@ -5,32 +5,15 @@ cross-engine sim-to-sim transfer test.
 """
 
 from collections.abc import Sequence
-from typing import NamedTuple, Protocol
+from typing import NamedTuple
 
-import mujoco
-import numpy as np
-
-from rl.spec import (
-    ACTION_DIM,
-    COMMANDS,
-    SUBSTEPS,
-    apply_residual,
-    base_targets,
-    build_obs,
-    make_reference_gaits,
-)
+from rl.spec import COMMANDS, make_reference_gaits
+from runtime.loop import Policy, run
+from runtime.sim_robot import SimRobot
 from sim.duck import build_model
 from sim.hal import RAMP_S, require_real
 from sim.lqr import settle
-from sim.rollout import (
-    DEFAULT_PUSHES,
-    MAX_PEAK_PCT,
-    MAX_RMS_PCT,
-    Push,
-    StallMeter,
-    has_fallen,
-    push_at,
-)
+from sim.rollout import DEFAULT_PUSHES, MAX_PEAK_PCT, MAX_RMS_PCT, Push, StallMeter
 
 WALK_CMD = COMMANDS["walk"]
 MIN_WALK_DIST_M = 0.10
@@ -39,10 +22,6 @@ SCENARIO_STAND = "stand +0g"
 SCENARIO_WALK = "walk vx=0.1 +0g"
 SCENARIO_PUSH = "walk +0g + pushes"
 SCENARIO_HEAD_100G = "walk +100g"
-
-
-class Policy(Protocol):
-    def act(self, obs: np.ndarray) -> np.ndarray: ...
 
 
 class ScenarioResult(NamedTuple):
@@ -83,38 +62,23 @@ def eval_scenario(
     if steps < 1:
         raise ValueError(f"duration_s ({duration_s}) yields < 1 control step at dt={hal.dt}")
 
-    obs = hal.read_obs()
-    t0 = obs.t
     gaits = make_reference_gaits(model)
-    base_adr = int(model.jnt_qposadr[model.body_jntadr[hal.base_id]])
-    start_x = float(hal.data.qpos[base_adr])
-
-    measure_start = int(RAMP_S / hal.dt)
     meter = StallMeter()
-    prev_a = np.zeros(ACTION_DIM, dtype=np.float32)
-    fell = self_col = False
-    upright_s = duration_s
-
-    for k in range(steps):
-        t_rel = hal.data.time - t0
-        if k % SUBSTEPS == 0:
-            prev_a = policy.act(build_obs(obs, prev_a, t_rel, cmd))
-            hal.apply_targets(apply_residual(base_targets(t_rel, cmd, gaits), prev_a))
-        fx, fy = push_at(t_rel, pushes)
-        hal.data.xfrc_applied[hal.trunk_id, :2] = (fx, fy)
-        mujoco.mj_step(model, hal.data)
-        self_col = self_col or hal.has_self_collision()
-        obs = hal.read_obs()
-        if k >= measure_start:
-            meter.add(obs.torque)
-        if has_fallen(obs):
-            fell, upright_s = True, hal.data.time - t0
-            break
-    hal.data.xfrc_applied[hal.trunk_id, :2] = 0.0
+    robot = SimRobot(hal, pushes=pushes, meter=meter, measure_after_s=RAMP_S)
+    reason, _ = run(
+        robot, policy, cmd, seconds=duration_s, gaits=gaits,
+        ramp_s=0.0, realtime=False, ease_on_soft_fault=False, check_tilt=False,
+    )
+    if reason == "interrupt":  # `run` absorbs Ctrl-C; a truncated rollout must not be scored
+        raise KeyboardInterrupt
+    if reason not in ("ok", "sim_fall"):  # loop/config/IMU faults must never produce a score
+        raise RuntimeError(f"eval_scenario {name!r} stopped unexpectedly: reason={reason!r}")
+    fell, self_col = robot.sim_fell, robot.self_collided
+    upright_s = robot.upright_s if fell else duration_s
 
     peak_pct, peak_joint = meter.peak_pct()
     rms_pct, rms_joint = meter.rms_pct()
-    dist_x = float(hal.data.qpos[base_adr]) - start_x
+    dist_x = robot.dist_x_m()
     warned = bool(hal.sim_warnings())
     passed = (
         upright_s >= min_upright_s

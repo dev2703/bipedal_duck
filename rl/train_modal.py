@@ -47,6 +47,7 @@ if modal is not None:
         .env({"PYTHONPATH": "/root", "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1"})
         .add_local_dir("sim", remote_path="/root/sim", ignore=["__pycache__", "*.pyc"])
         .add_local_dir("rl", remote_path="/root/rl", ignore=["__pycache__", "*.pyc", "artifacts"])
+        .add_local_dir("runtime", remote_path="/root/runtime", ignore=["__pycache__", "*.pyc"])
         .add_local_dir(
             "third_party/open_duck_mini_v2",
             remote_path="/root/third_party/open_duck_mini_v2",
