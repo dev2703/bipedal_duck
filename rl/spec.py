@@ -9,6 +9,7 @@ import numpy as np
 from sim.duck import CROUCH_POSE
 from sim.gait import GaitSpec, ReferenceGait, generate_gait
 from sim.hal import JOINTS, SimHAL, is_real
+from sim.lqr import ramp_factor
 
 LEG_IDX: tuple[int, ...] = (0, 1, 2, 3, 4, 11, 12, 13, 14, 15)
 _LEG_IDX_ARR = np.asarray(LEG_IDX, dtype=np.intp)
@@ -22,6 +23,7 @@ ACTION_SCALE = 0.25
 OBS_DIM = 41
 ACTION_DIM = 10
 GAIT_PERIOD_S = 0.5
+DEFAULT_OBS_CLIP = 10.0
 
 COMMANDS: dict[str, tuple[float, float, float]] = {
     "stand": (0.0, 0.0, 0.0),
@@ -116,6 +118,21 @@ def ref_targets(
             raise ValueError("Missing 'walk' entry in reference gaits")
         return gaits["walk"].targets(t_val)
     raise ValueError(f"Unknown command: {tuple(cmd_arr.tolist())}")
+
+
+def base_targets(
+    t_rel: float,
+    cmd: Sequence[float],
+    gaits: Mapping[str, ReferenceGait],
+) -> dict[str, float]:
+    """Blend CROUCH_POSE to ref_targets via ramp_factor across all JOINTS."""
+    ref = ref_targets(t_rel, cmd, gaits)
+    ramp = ramp_factor(t_rel)
+    out: dict[str, float] = {}
+    for j in JOINTS:
+        crouch = CROUCH_POSE.get(j, 0.0)
+        out[j] = crouch + ramp * (ref.get(j, crouch) - crouch)
+    return out
 
 
 def apply_residual(base_targets: Mapping[str, float], action: np.ndarray) -> dict[str, float]:

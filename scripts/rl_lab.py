@@ -1,16 +1,19 @@
 """RL policy deployment-path lab: run the ONNX policy through SimHAL and gate the rollouts."""
 
 import argparse
+import math
 from pathlib import Path
 
 from rl.eval_sim2sim import ScenarioResult, run_suite
 from rl.policy import load_policy
 from sim.rollout import MAX_PEAK_PCT, MAX_RMS_PCT
 
-DEFAULT_POLICY = Path("rl/artifacts/policy.onnx")
+DEFAULT_POLICY = Path(__file__).resolve().parents[1] / "rl" / "artifacts" / "policy.onnx"
 HONESTY_NOTE = (
-    "Note: this gate validates the deployment path (ONNX, SimHAL, portable observations,\n"
-    "50 Hz zero-order hold). It is not a cross-engine sim-to-sim transfer test."
+    "Note: this gate validates the deployment path (ONNX, SimHAL, 50 Hz zero-order hold) "
+    "on bare +0g pre-SysID Mode B "
+    "(kp=15, flat stall, unmodelled latency/backlash, sim-only IMU).\n"
+    "It is not a cross-engine sim-to-sim transfer test."
 )
 
 
@@ -33,6 +36,8 @@ def _notes(r: ScenarioResult) -> str:
 
 def run_lab(policy_path: Path, duration_s: float) -> int:
     """Print the scenario table; return 0 iff every gating scenario passes."""
+    if isinstance(duration_s, bool) or not math.isfinite(duration_s) or duration_s <= 0.0:
+        raise ValueError(f"duration_s must be finite and > 0, got {duration_s!r}")
     if not policy_path.is_file():
         raise SystemExit(f"policy artifact not found: {policy_path}. Run `make rl_train` first.")
     results = run_suite(load_policy(policy_path), duration_s=duration_s)

@@ -61,12 +61,17 @@ def max_pct(forces: np.ndarray) -> tuple[float, str]:
     return float(pcts[idx]), JOINTS[idx]
 
 
+def is_fallen(root_z: float, trunk_up_z: float) -> bool:
+    """Return True if trunk height or uprightness violates standing thresholds."""
+    return root_z < FALL_Z or trunk_up_z < MIN_UP_Z
+
+
 def has_fallen(obs: Obs) -> bool:
     """Return True if trunk height or uprightness violates standing thresholds."""
-    return obs.root_z < FALL_Z or obs.trunk_up_z < MIN_UP_Z
+    return is_fallen(obs.root_z, obs.trunk_up_z)
 
 
-def _push_at(t: float, pushes: Sequence[Push]) -> tuple[float, float]:
+def push_at(t: float, pushes: Sequence[Push]) -> tuple[float, float]:
     """Sum of forces of all pushes active at time t; (0.0, 0.0) when none."""
     fx = fy = 0.0
     for p in pushes:
@@ -74,6 +79,9 @@ def _push_at(t: float, pushes: Sequence[Push]) -> tuple[float, float]:
             fx += p.force_xy[0]
             fy += p.force_xy[1]
     return fx, fy
+
+
+_push_at = push_at
 
 
 def budget_ceiling(results: Sequence[tuple[int, bool]]) -> int | None:
@@ -111,7 +119,7 @@ def run_standing_rollout(
     for k in range(steps):
         t = obs.t
         targets = standing_targets(t)
-        push = _push_at(t, pushes)
+        push = push_at(t, pushes)
         cmd = targets if controller is None else controller(targets, obs, dt)
         obs = (
             hal.step(cmd, push)

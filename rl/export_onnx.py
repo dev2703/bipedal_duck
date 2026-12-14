@@ -12,11 +12,11 @@ import numpy as np
 import onnx
 from onnx import TensorProto, helper, numpy_helper
 
-from rl.spec import ACTION_DIM, OBS_DIM
+from rl.policy import NumpyPolicy
+from rl.spec import ACTION_DIM, DEFAULT_OBS_CLIP, OBS_DIM
 
 OPSET_VERSION = 17
 ONNX_IR_VERSION = 8
-DEFAULT_OBS_CLIP = 10.0
 DEFAULT_PARITY_TOL = 1e-5
 
 LayerSpec = tuple[np.ndarray, np.ndarray, str]
@@ -85,22 +85,6 @@ def _validate_export_spec(
     return validated, mean, std, clip_val
 
 
-def _numpy_forward(
-    obs: np.ndarray,
-    mean: np.ndarray,
-    std: np.ndarray,
-    obs_clip: float,
-    layers: Sequence[LayerSpec],
-) -> np.ndarray:
-    """Reference float32 forward pass matching ONNX graph and NumpyPolicy."""
-    x = np.clip((obs.astype(np.float32) - mean) / std, -obs_clip, obs_clip)
-    for w, b, act in layers:
-        x = x @ w.T + b
-        if act == "tanh":
-            x = np.tanh(x)
-    return x.astype(np.float32)
-
-
 def _build_onnx_model(
     layers: Sequence[LayerSpec],
     mean: np.ndarray,
@@ -166,18 +150,7 @@ def verify_onnx_parity(
     """Verify ONNX Runtime output matches NumPy JSON (and optional PyTorch) within tol."""
     import onnxruntime as ort
 
-    spec = json.loads(Path(json_path).read_text())
-    mean = np.asarray(spec["obs_mean"], dtype=np.float32)
-    std = np.asarray(spec["obs_std"], dtype=np.float32)
-    obs_clip = float(spec["obs_clip"])
-    layers: list[LayerSpec] = [
-        (
-            np.asarray(layer["weight"], dtype=np.float32),
-            np.asarray(layer["bias"], dtype=np.float32),
-            str(layer["activation"]),
-        )
-        for layer in spec["layers"]
-    ]
+    np_policy = NumpyPolicy(json_path)
 
     opts = ort.SessionOptions()
     opts.intra_op_num_threads = 1
@@ -199,12 +172,15 @@ def verify_onnx_parity(
     ort_outs = np.vstack(
         [session.run(None, {in_name: obs_batch[i : i + 1]})[0] for i in range(num_samples)]
     )
-    np_outs = _numpy_forward(obs_batch, mean, std, obs_clip, layers)
+    np_outs = np_policy.forward(obs_batch, clip=False)
     max_err = float(np.max(np.abs(ort_outs - np_outs)))
 
     if torch_actor is not None:
         import torch
 
+        mean = np_policy.mean.astype(np.float32)
+        std = np_policy.std.astype(np.float32)
+        obs_clip = np_policy.obs_clip
         with torch.no_grad():
             x_t = torch.from_numpy(
                 np.clip((obs_batch - mean) / std, -obs_clip, obs_clip)
@@ -255,6 +231,11 @@ def export_policy(
     }
     json_out.write_text(json.dumps(weights_payload))
 
-    return verify_onnx_parity(
-        onnx_out, json_out, torch_actor=torch_actor, tol=parity_tol
-    )
+    try:
+        return verify_onnx_parity(
+            onnx_out, json_out, torch_actor=torch_actor, tol=parity_tol
+        )
+    except Exception:
+        onnx_out.unlink(missing_ok=True)
+        json_out.unlink(missing_ok=True)
+        raise

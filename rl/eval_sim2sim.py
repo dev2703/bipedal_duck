@@ -4,6 +4,7 @@ Validates ONNX + SimHAL + portable observations + 50 Hz zero-order hold; it is n
 cross-engine sim-to-sim transfer test.
 """
 
+import math
 from collections.abc import Sequence
 from typing import NamedTuple, Protocol
 
@@ -11,27 +12,34 @@ import mujoco
 import numpy as np
 
 from rl.spec import (
+    ACTION_DIM,
+    COMMANDS,
     SUBSTEPS,
     apply_residual,
+    base_targets,
     build_obs,
     make_reference_gaits,
-    ref_targets,
 )
-from sim.duck import CROUCH_POSE, RAMP_S, build_model
+from sim.duck import RAMP_S, build_model
 from sim.hal import JOINTS
-from sim.lqr import ramp_factor, settle
+from sim.lqr import settle
 from sim.rollout import (
     DEFAULT_PUSHES,
     MAX_PEAK_PCT,
     MAX_RMS_PCT,
     Push,
-    _push_at,
     has_fallen,
     max_pct,
+    push_at,
 )
 
-WALK_CMD = (0.10, 0.0, 0.0)
+WALK_CMD = COMMANDS["walk"]
 MIN_WALK_DIST_M = 0.10
+MIN_UPRIGHT_S = 5.0
+SCENARIO_STAND = "stand +0g"
+SCENARIO_WALK = "walk vx=0.1 +0g"
+SCENARIO_PUSH = "walk +0g + pushes"
+SCENARIO_HEAD_100G = "walk +100g"
 
 
 class Policy(Protocol):
@@ -63,24 +71,29 @@ def eval_scenario(
     head_delta_kg: float = 0.0,
     pushes: Sequence[Push] = (),
     duration_s: float = 8.0,
-    min_upright_s: float = 5.0,
+    min_upright_s: float = MIN_UPRIGHT_S,
     min_dist_x_m: float | None = None,
     gating: bool = True,
 ) -> ScenarioResult:
     """Roll `policy` from the settled crouch for `duration_s` and score it against the gates."""
+    if isinstance(duration_s, bool) or not math.isfinite(duration_s) or duration_s <= 0.0:
+        raise ValueError(f"duration_s must be finite and > 0, got {duration_s!r}")
+
     model = build_model("position", head_delta_kg=head_delta_kg)
     hal = settle(model, "position")
+    steps = int(duration_s / hal.dt)
+    if steps < 1:
+        raise ValueError(f"duration_s ({duration_s}) yields < 1 control step at dt={hal.dt}")
+
     t0 = hal.read_obs().t
     gaits = make_reference_gaits(model)
     base_adr = int(model.jnt_qposadr[model.body_jntadr[hal.base_id]])
     start_x = float(hal.data.qpos[base_adr])
-    crouch = {j: CROUCH_POSE.get(j, 0.0) for j in JOINTS}
 
-    steps = int(duration_s / hal.dt)
     measure_start = int(RAMP_S / hal.dt)
     peak = np.zeros(len(JOINTS))
     sq_force = np.zeros(len(JOINTS))
-    prev_a = np.zeros(10, dtype=np.float32)
+    prev_a = np.zeros(ACTION_DIM, dtype=np.float32)
     fell = self_col = False
     upright_s = duration_s
 
@@ -88,11 +101,8 @@ def eval_scenario(
         t_rel = hal.data.time - t0
         if k % SUBSTEPS == 0:
             prev_a = policy.act(build_obs(hal, prev_a, t_rel, cmd))
-            ref = ref_targets(t_rel, cmd, gaits)
-            ramp = ramp_factor(t_rel)
-            base = {j: crouch[j] + ramp * (ref.get(j, crouch[j]) - crouch[j]) for j in JOINTS}
-            hal.apply_targets(apply_residual(base, prev_a))
-        fx, fy = _push_at(t_rel, pushes)
+            hal.apply_targets(apply_residual(base_targets(t_rel, cmd, gaits), prev_a))
+        fx, fy = push_at(t_rel, pushes)
         hal.data.xfrc_applied[hal.trunk_id, :2] = (fx, fy)
         mujoco.mj_step(model, hal.data)
         self_col = self_col or hal.has_self_collision()
@@ -127,18 +137,17 @@ def eval_scenario(
 
 def run_suite(policy: Policy, *, duration_s: float = 8.0) -> list[ScenarioResult]:
     """Run stand, walk, walk+pushes (gated) and walk+100g (report-only)."""
-    stand = (0.0, 0.0, 0.0)
     scenarios = (
-        dict(name="stand +0g", cmd=stand),
-        dict(name="walk vx=0.1 +0g", cmd=WALK_CMD, min_dist_x_m=MIN_WALK_DIST_M),
+        dict(name=SCENARIO_STAND, cmd=COMMANDS["stand"]),
+        dict(name=SCENARIO_WALK, cmd=WALK_CMD, min_dist_x_m=MIN_WALK_DIST_M),
         dict(
-            name="walk +0g + pushes",
+            name=SCENARIO_PUSH,
             cmd=WALK_CMD,
             pushes=DEFAULT_PUSHES,
             min_dist_x_m=MIN_WALK_DIST_M,
         ),
         dict(
-            name="walk +100g",
+            name=SCENARIO_HEAD_100G,
             cmd=WALK_CMD,
             head_delta_kg=0.10,
             min_dist_x_m=MIN_WALK_DIST_M,
