@@ -8,4 +8,6 @@ Clean-room KiCad schematics, netlists, and BOMs in `electronics/kicad/` are lice
 
 Clean-room parametric CAD outputs (`cad/out/*.stl`, `cad/out/*.step`, `cad/out/mass_props.json`) are licensed under CERN-OHL-P-2.0 (see `cad/LICENSE`); `cad/*.py` generators are licensed under Apache-2.0.
 
-Clean-room Blender visual shell assets and renders (`blender/out/*`) are licensed under CC-BY-4.0 (see `blender/LICENSE`); `blender/shells.py` is licensed under Apache-2.0.
+Clean-room Blender visual shell assets and renders (`blender/out/*`) are licensed under CC-BY-4.0 (see `blender/LICENSE`); `blender/shells.py` is licensed under Apache-2.0. Documentation under `docs/` is licensed under CC-BY-4.0.
+
+Clean-room runtime deployment and commissioning patterns in `runtime/` and `rl/` (self-describing policy manifests, unified 50 Hz control loop, hold-before-enable ramping, JSONL telemetry replay, and 3-pose IMU calibration) take high-level architectural inspiration from `meetsitaram/duck-droids` (Apache License 2.0); zero source files, CAD meshes, audio files, or model weights are copied from that repository.

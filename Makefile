@@ -4,7 +4,7 @@ ODM_DIR := third_party/open_duck_mini_v2
 ODM_STAMP := $(ODM_DIR)/.sha-$(ODM_SHA)
 VIEWER_PY := $(if $(filter Darwin,$(shell uname -s)),mjpython,python)
 
-.PHONY: assets sync lint doctor sweep pid lqr compliance gait rl_train rl_eval cad electronics head-act studio stand test
+.PHONY: assets sync lint doctor sweep pid lqr compliance gait rl_train rl_eval cad electronics head-act studio stand run-sim commission test
 
 assets: $(ODM_STAMP)
 
@@ -69,6 +69,12 @@ studio: assets
 
 stand: assets
 	uv run --locked $(VIEWER_PY) -m scripts.stand
+
+run-sim: assets
+	uv run --locked python -m runtime.loop --sim --policy head_wave --cmd stand --seconds 4
+
+commission:
+	uv run --locked python -m runtime.commission --help
 
 test: assets
 	uv run --locked pytest
