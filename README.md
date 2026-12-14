@@ -17,6 +17,8 @@ make pid         # run Mode A P/PD/PID torque standing lab
 make lqr         # run Mode A PID vs. whole-body LQR standing lab
 make compliance  # run Mode A impedance vs. Mode B admittance lab + honesty table
 make gait        # run clean-room reference gait inspection + open-loop Mode B probe
+make rl_train    # run CPU-only Modal PPO training & export ONNX/JSON artifacts
+make rl_eval     # evaluate ONNX policy through SimHAL deployment-path gates
 make cad         # export clean-room CAD, run 20-gate fit/wall checks, & render hero
 make electronics # run Slice 4 power budget, KiCad ERC, and Pico 2 firmware checks
 make head-act    # run Slice 6 head expression stall gates + ACT gaze lab
