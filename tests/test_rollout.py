@@ -1,18 +1,24 @@
 """Tests for sim.rollout: push schedule, HAL seam, warning plumbing, budget_ceiling."""
 
+from dataclasses import replace
+
 import numpy as np
 import pytest
 
 from scripts.torque_sweep import run_rollout
 from sim.duck import build_model
-from sim.hal import JOINTS, MG90S_STALL_NM, STS3215_STALL_NM, SimHAL
+from sim.hal import JOINTS, MG90S_STALL_NM, STS3215_STALL_NM, Obs, SimHAL
 from sim.rollout import (
     DEFAULT_PUSHES,
+    FALL_Z,
+    MIN_UP_Z,
     PUSH_DUR_S,
     PUSH_N,
     Push,
     StallMeter,
     budget_ceiling,
+    has_fallen,
+    is_tilted,
     push_at,
     run_standing_rollout,
 )
@@ -139,3 +145,56 @@ def test_stall_meter_scales_per_actuator_stall() -> None:
     sample[knee] = 1.0  # 53.8 % of STS3215 now beats the antenna
     meter.add(sample)
     assert meter.peak_pct() == (pytest.approx(1.0 / STS3215_STALL_NM * 100.0), "right_knee")
+
+
+_Z = np.zeros(len(JOINTS))
+_UPRIGHT = Obs(t=0.0, qpos=_Z, qvel=_Z, torque=_Z, root_z=0.2, trunk_up_z=1.0)
+
+
+def test_has_fallen_thresholds_and_requires_root_z() -> None:
+    assert (FALL_Z, MIN_UP_Z) == (0.12, 0.7)
+    assert not has_fallen(_UPRIGHT)
+    assert not has_fallen(replace(_UPRIGHT, root_z=FALL_Z, trunk_up_z=MIN_UP_Z))
+    assert has_fallen(replace(_UPRIGHT, root_z=0.119))
+    assert has_fallen(replace(_UPRIGHT, trunk_up_z=0.69))
+    with pytest.raises(ValueError, match="root_z"):
+        has_fallen(replace(_UPRIGHT, root_z=None))  # hardware Obs: trunk height unobservable
+
+
+def test_has_fallen_on_sim_obs() -> None:
+    obs = SimHAL(build_model("position")).read_obs()
+    assert obs.root_z is not None and not has_fallen(obs)
+
+
+@pytest.mark.parametrize(
+    ("gravity", "tilted"),
+    [
+        ((0.0, 0.0, -1.0), False),
+        ((0.0, -0.714, -0.7), False),  # exactly MIN_UP_Z: not tilted
+        ((0.0, -0.72, -0.69), True),
+        ((1.0, 0.0, 0.0), True),
+        ((0.0, 0.0, 1.0), True),  # upside down
+        (np.array([0, 0, -1]), False),  # integer dtype accepted
+    ],
+)
+def test_is_tilted_uses_min_up_z(gravity, tilted: bool) -> None:
+    assert is_tilted(gravity) is tilted
+
+
+@pytest.mark.parametrize(
+    "gravity",
+    [
+        (0.0, -1.0),
+        np.zeros((3, 1)),
+        (0.0, 0.0, np.nan),
+        (0.0, np.inf, -1.0),
+        np.array([True, False, True]),
+        [0.0, True, -1.0],
+        True,
+        None,
+        ("0", "0", "-1"),
+    ],
+)
+def test_is_tilted_rejects_non_3d_non_finite_and_bool(gravity) -> None:
+    with pytest.raises(ValueError, match="gravity must be 3 finite numbers"):
+        is_tilted(gravity)

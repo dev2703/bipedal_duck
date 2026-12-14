@@ -21,6 +21,7 @@ WDT_TIMEOUT_MS = 1000  # hardware watchdog, fed once per loop iteration
 LOOP_SLEEP_MS = 1
 FOOT_PERIOD_MS = 20
 IMU_PERIOD_MS = 20
+IMU_REPORT_INTERVAL_US = 10000  # 100 Hz
 FAULT_PERIOD_MS = 100
 
 
@@ -86,17 +87,19 @@ def main():
     pwm_left = make_pwm("left_antenna_pwm")
     pwm_right = make_pwm("right_antenna_pwm")
 
-    try:
-        i2c.writeto(BNO085_ADDR, bno085.build_shtp_packet(
-            bno085.SHTP_CHANNEL_CONTROL, 0, bno085.build_set_feature_command()))
-    except OSError:
-        pass  # sensor absent: IMU stays stale, antennas/watchdog unaffected
+    for seq, report_id in enumerate((bno085.REPORT_ROTATION_VECTOR, bno085.REPORT_GYRO)):
+        try:
+            i2c.writeto(BNO085_ADDR, bno085.build_shtp_packet(
+                bno085.SHTP_CHANNEL_CONTROL, seq,
+                bno085.build_set_feature_command(report_id, IMU_REPORT_INTERVAL_US)))
+        except OSError:
+            pass  # sensor absent: IMU stays stale, antennas/watchdog unaffected
 
     wdt = machine.WDT(timeout=WDT_TIMEOUT_MS)
     ctl = controller.PicoController(time.ticks_ms())
     rx = b""
-    last_imu = None
-    quat = (0.0, 0.0, 0.0, 1.0)
+    last_imu = last_rot = last_gyro = None  # last_imu: the older of the two report times
+    quat = gyro = None
     t_foot = t_imu = t_fault = time.ticks_ms()
     last_fault_sent = None
 
@@ -126,10 +129,16 @@ def main():
         pkt = read_imu_packet(i2c)
         if pkt is not None:
             try:
-                quat = bno085.parse_rotation_vector(pkt)
-                last_imu = now
+                quat_new, gyro_new = bno085.parse_sensor_reports(pkt)
             except ValueError:
-                pass
+                quat_new = gyro_new = None
+            if quat_new is not None:
+                quat, last_rot = quat_new, now
+            if gyro_new is not None:
+                gyro, last_gyro = gyro_new, now
+            if last_rot is not None and last_gyro is not None:
+                rot_older = time.ticks_diff(last_gyro, last_rot) > 0
+                last_imu = last_rot if rot_older else last_gyro
 
         set_pulse_us(pwm_left, ctl.left_us)
         set_pulse_us(pwm_right, ctl.right_us)
@@ -143,7 +152,8 @@ def main():
             t_imu = now
             age = time.ticks_diff(now, last_imu)
             uart.write(protocol.encode(
-                "IMU", fmt(quat[0]), fmt(quat[1]), fmt(quat[2]), fmt(quat[3]), age))
+                "IMU", fmt(quat[0]), fmt(quat[1]), fmt(quat[2]), fmt(quat[3]),
+                fmt(gyro[0]), fmt(gyro[1]), fmt(gyro[2]), age))
         if ctl.fault != last_fault_sent or time.ticks_diff(now, t_fault) >= FAULT_PERIOD_MS:
             t_fault = now
             last_fault_sent = ctl.fault

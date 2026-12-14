@@ -52,6 +52,7 @@ STALL_ARR: np.ndarray = np.array([STALL_NM[j] for j in JOINTS], dtype=float)
 # roll/yaw use right-handed world axes.
 DEFAULT_SIGNS: dict[str, float] = {"right_hip_pitch": -1.0, "right_antenna": -1.0}
 RAMP_S = 0.5
+MIN_UP_Z = 0.7  # uprightness limit: cosine of the trunk tilt angle
 # Symmetric logical pose in HAL space (SimHAL handles right_hip_pitch sign flip).
 CROUCH_POSE: dict[str, float] = {
     "left_hip_pitch": -0.35,
@@ -118,6 +119,12 @@ def require_vec(values: object, length: int, name: str) -> np.ndarray:
     return raw.astype(np.float64)
 
 
+def is_tilted(gravity: np.ndarray) -> bool:
+    """Return True if body-frame projected gravity shows the trunk past the uprightness limit."""
+    g = require_vec(gravity, 3, "gravity")
+    return bool(float(-g[2]) < MIN_UP_Z)
+
+
 @dataclass(frozen=True)
 class Calibration:
     """Validated per-joint sign and offset arrays ordered by JOINTS."""
@@ -163,14 +170,20 @@ def pack_joints(values: dict[str, float], label: str = "Targets") -> np.ndarray:
 
 @dataclass(frozen=True)
 class Obs:
-    """Logical-space simulation state snapshot ordered by JOINTS."""
+    """Portable logical-space state snapshot; joint arrays are ordered by JOINTS.
+
+    `gravity` (unit vector) and `gyro` (rad/s) are body-frame IMU readings. `root_z` is None
+    where trunk height is unobservable (hardware).
+    """
 
     t: float
     qpos: np.ndarray
     qvel: np.ndarray
     torque: np.ndarray
-    root_z: float
+    root_z: float | None
     trunk_up_z: float
+    gravity: np.ndarray | None = None
+    gyro: np.ndarray | None = None
 
 
 class SimHAL:
@@ -250,6 +263,10 @@ class SimHAL:
 
     def read_obs(self) -> Obs:
         """Read logical-space state ordered by JOINTS."""
+        import mujoco
+
+        mat = np.empty(9, dtype=np.float64)
+        mujoco.mju_quat2Mat(mat, self.data.qpos[3:7])
         return Obs(
             t=float(self.data.time),
             qpos=self.read_qpos(),
@@ -257,6 +274,8 @@ class SimHAL:
             torque=self.data.actuator_force[self.act_ids] * self.signs,
             root_z=float(self.data.xpos[self.base_id, 2]),
             trunk_up_z=float(self.data.xmat[self.trunk_id, 8]),
+            gravity=mat.reshape(3, 3).T @ np.array([0.0, 0.0, -1.0], dtype=np.float64),
+            gyro=self.data.qvel[3:6].copy(),
         )
 
     def _write_ctrl(self, raw: np.ndarray) -> None:

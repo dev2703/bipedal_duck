@@ -9,13 +9,12 @@ from typing import TYPE_CHECKING, Any
 
 import numpy as np
 
-from sim.hal import CROUCH_POSE, JOINTS, ramp_factor, require_real, require_vec
+from sim.hal import CROUCH_POSE, JOINTS, Obs, ramp_factor, require_real, require_vec
 
 if TYPE_CHECKING:
     import mujoco
 
     from sim.gait import ReferenceGait
-    from sim.hal import SimHAL
 
 LEG_IDX: tuple[int, ...] = (0, 1, 2, 3, 4, 11, 12, 13, 14, 15)
 _LEG_IDX_ARR = np.asarray(LEG_IDX, dtype=np.intp)
@@ -101,19 +100,8 @@ class GaitTable:
         return cls(period=data["period"], qpos=data["qpos"])
 
 
-def imu(hal: SimHAL) -> tuple[np.ndarray, np.ndarray]:
-    """Return sim-only (projected_gravity, body_local_gyro) from the base freejoint."""
-    import mujoco
-
-    mat = np.empty(9, dtype=np.float64)
-    mujoco.mju_quat2Mat(mat, hal.data.qpos[3:7])
-    proj_g = mat.reshape(3, 3).T @ np.array([0.0, 0.0, -1.0], dtype=np.float64)
-    gyro = hal.data.qvel[3:6].copy()
-    return proj_g, gyro
-
-
 def build_obs(
-    hal: SimHAL,
+    obs: Obs,
     prev_a: np.ndarray,
     t_rel: float,
     cmd: Sequence[float],
@@ -125,10 +113,12 @@ def build_obs(
     t_val = require_real(t_rel, "t_rel", lo=0.0)
     period_val = require_real(period, "period", gt=0.0)
 
-    obs = hal.read_obs()
+    if obs.gravity is None or obs.gyro is None:
+        raise ValueError("obs.gravity and obs.gyro are required for build_obs")
+    proj_g = require_vec(obs.gravity, 3, "obs.gravity")
+    gyro = require_vec(obs.gyro, 3, "obs.gyro")
     leg_q = obs.qpos[_LEG_IDX_ARR]
     leg_qd = obs.qvel[_LEG_IDX_ARR]
-    proj_g, gyro = imu(hal)
 
     phase = (t_val / period_val) % 1.0
     angle = 2.0 * math.pi * phase

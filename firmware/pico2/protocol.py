@@ -7,7 +7,9 @@ Message types and field conventions:
     HB     seq                              host -> pico heartbeat
     ANT    left_us, right_us                host -> pico antenna pulse widths
     FOOT   left, right, estop               pico -> host debounced (1 = asserted)
-    IMU    qx, qy, qz, qw, age_ms           pico -> host unit quaternion + report age
+    IMU    qx, qy, qz, qw, gx, gy, gz, age_ms
+                                            pico -> host unit quaternion, gyro rad/s,
+                                            age of the older of the two reports
     FAULT  active, reason                   pico -> host watchdog state (1/0, token)
 
 Pure Python for both CPython and MicroPython: no typing, dataclasses or numpy.

@@ -20,7 +20,7 @@ class PicoHostBridge:
         self._hb_seq = 0
         self.bad_frames = 0
         self.foot = None  # (left, right, estop) bools, or None before the first FOOT
-        self.imu = None  # (qx, qy, qz, qw, age_ms)
+        self.imu = None  # (qx, qy, qz, qw, gx, gy, gz, age_ms)
         self.fault = None  # (active: bool, reason: str)
 
     # -- host -> pico ----------------------------------------------------------------
@@ -52,8 +52,9 @@ class PicoHostBridge:
     def parse(line):
         """Decode one frame into ``(msg_type, value)``; ValueError if malformed.
 
-        FOOT -> ``(left, right, estop)`` bools; IMU -> ``(qx, qy, qz, qw, age_ms)``;
+        FOOT -> ``(left, right, estop)`` bools; IMU -> ``(qx, qy, qz, qw, gx, gy, gz, age_ms)``;
         FAULT -> ``(active, reason)``; HB/ANT echoes -> raw field tuples.
+        IMU also requires a unit quaternion (norm within 1e-2) and ``age_ms >= 0``.
         """
         msg_type, fields = protocol.decode(line)
         if msg_type == "FOOT":
@@ -63,12 +64,19 @@ class PicoHostBridge:
                 raise ValueError("FOOT fields must be 0 or 1")
             return msg_type, tuple(f == "1" for f in fields)
         if msg_type == "IMU":
-            if len(fields) != 5:
-                raise ValueError("IMU needs 5 fields")
-            quat = tuple(float(f) for f in fields[:4])
-            if not all(math.isfinite(q) for q in quat):
-                raise ValueError("IMU quaternion must be finite")
-            return msg_type, (*quat, int(fields[4]))
+            if len(fields) != 8:
+                raise ValueError("IMU needs 8 fields")
+            values = tuple(float(f) for f in fields[:7])
+            if not all(math.isfinite(v) for v in values):
+                raise ValueError("IMU quaternion and gyro must be finite")
+            age_ms = int(fields[7])
+            if age_ms < 0:
+                raise ValueError("IMU age_ms must be >= 0")
+            qx, qy, qz, qw = values[:4]
+            norm = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
+            if abs(norm - 1.0) > 1e-2:
+                raise ValueError(f"IMU quaternion not unit: norm={norm}")
+            return msg_type, (*values, age_ms)
         if msg_type == "FAULT":
             if len(fields) != 2:
                 raise ValueError("FAULT needs 2 fields")

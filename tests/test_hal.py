@@ -1,5 +1,6 @@
 """Pytest suite for SimHAL safety guards, HeadTeleop, payloads, and standing targets."""
 
+import math
 import subprocess
 import sys
 from pathlib import Path
@@ -327,16 +328,77 @@ def test_ramp_factor() -> None:
         assert ramp_factor(t) == 1.0
 
 
+def _quat_wxyz(axis: tuple[float, float, float], angle: float) -> np.ndarray:
+    """MuJoCo scalar-first unit quaternion for a rotation of `angle` rad about `axis`."""
+    u = np.asarray(axis, dtype=float) / np.linalg.norm(axis)
+    return np.array([math.cos(angle / 2), *(math.sin(angle / 2) * u)])
+
+
+def _rodrigues(axis: tuple[float, float, float], angle: float) -> np.ndarray:
+    """Body-to-world rotation matrix from axis-angle (independent of MuJoCo's quat2Mat)."""
+    x, y, z = np.asarray(axis, dtype=float) / np.linalg.norm(axis)
+    k = np.array([[0.0, -z, y], [z, 0.0, -x], [-y, x, 0.0]])
+    return np.eye(3) + math.sin(angle) * k + (1.0 - math.cos(angle)) * (k @ k)
+
+
+def test_read_obs_gravity_upright_and_gyro_at_rest(pos_model: mujoco.MjModel) -> None:
+    """Verify the keyframe-free initial pose reads gravity (0, 0, -1) and zero gyro."""
+    obs = SimHAL(pos_model).read_obs()
+    assert obs.gravity.shape == obs.gyro.shape == (3,)
+    assert obs.gravity.dtype == obs.gyro.dtype == np.float64
+    np.testing.assert_allclose(obs.gravity, (0.0, 0.0, -1.0), atol=1e-12)
+    np.testing.assert_array_equal(obs.gyro, 0.0)
+    assert abs(-obs.gravity[2] - obs.trunk_up_z) < 1e-12
+
+
+@pytest.mark.parametrize(
+    ("axis", "angle", "analytic"),
+    [
+        ((1.0, 0.0, 0.0), math.pi / 2, (0.0, -1.0, 0.0)),
+        ((0.0, 1.0, 0.0), math.pi / 2, (1.0, 0.0, 0.0)),
+        ((0.0, 0.0, 1.0), 1.1, (0.0, 0.0, -1.0)),  # pure yaw leaves body-frame gravity alone
+        ((1.0, 0.0, 0.0), math.pi, (0.0, 0.0, 1.0)),  # upside down
+        ((1.0, 2.0, 3.0), 0.6, None),
+        ((-0.4, 0.9, 0.2), 2.3, None),
+    ],
+)
+def test_read_obs_gravity_and_gyro_under_tilt(
+    pos_model: mujoco.MjModel, axis: tuple[float, float, float], angle: float, analytic
+) -> None:
+    """Verify gravity == R(qpos[3:7]).T @ (0, 0, -1), -gravity[2] == trunk_up_z, gyro == qvel."""
+    hal = SimHAL(pos_model)
+    hal.data.qpos[3:7] = _quat_wxyz(axis, angle)
+    hal.data.qvel[3:6] = (0.3, -1.2, 2.5)
+    mujoco.mj_forward(hal.model, hal.data)  # trunk xmat is only current after kinematics
+    obs = hal.read_obs()
+
+    expected = _rodrigues(axis, angle).T @ np.array([0.0, 0.0, -1.0])
+    np.testing.assert_allclose(obs.gravity, expected, atol=1e-12)
+    if analytic is not None:
+        np.testing.assert_allclose(obs.gravity, analytic, atol=1e-12)
+    assert np.linalg.norm(obs.gravity) == pytest.approx(1.0, abs=1e-12)
+    assert abs(-obs.gravity[2] - obs.trunk_up_z) < 1e-12
+    np.testing.assert_array_equal(obs.gyro, hal.data.qvel[3:6])
+
+    obs.gyro[:] = 99.0  # Obs must own its gyro array, not alias MjData
+    assert hal.data.qvel[3:6].tolist() == [0.3, -1.2, 2.5]
+
+
 def test_hal_imports_without_mujoco() -> None:
     """Verify `import sim.hal` and its portable contract load with mujoco blocked."""
     names = (
-        "JOINTS CROUCH_POSE RAMP_S ramp_factor Calibration Obs require_real require_vec pack_joints"
+        "JOINTS CROUCH_POSE RAMP_S MIN_UP_Z ramp_factor Calibration Obs require_real require_vec "
+        "pack_joints is_tilted"
     )
     code = (
         "import sys; sys.modules['mujoco'] = None; import sim.hal as h; "
         f"missing = [n for n in {names.split()!r} if not hasattr(h, n)]; "
         "assert not missing, missing; assert sys.modules['mujoco'] is None; "
-        "h.pack_joints(dict.fromkeys(h.JOINTS, 0.0)); h.Calibration.from_overrides()"
+        "h.pack_joints(dict.fromkeys(h.JOINTS, 0.0)); h.Calibration.from_overrides(); "
+        "assert h.MIN_UP_Z == 0.7; "
+        "assert not h.is_tilted([0.0, 0.0, -1.0]) and not h.is_tilted([0.0, 0.0, -0.7]); "
+        "assert h.is_tilted([1.0, 0.0, 0.0]) and h.is_tilted([0.0, 0.0, 1.0]); "
+        "assert sys.modules['mujoco'] is None"
     )
     run = subprocess.run(
         [sys.executable, "-c", code],

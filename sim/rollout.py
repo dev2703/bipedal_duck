@@ -7,10 +7,11 @@ import numpy as np
 
 from sim.duck import standing_targets
 from sim.hal import JOINTS, RAMP_S, STALL_ARR, Obs, SimHAL, pack_joints
+from sim.hal import MIN_UP_Z as MIN_UP_Z
+from sim.hal import is_tilted as is_tilted
 
 HEAD_BUDGET_G = 100
 FALL_Z = 0.12
-MIN_UP_Z = 0.7
 MAX_PEAK_PCT = 50.0
 MAX_RMS_PCT = 30.0
 PUSH_N = 2.5
@@ -94,7 +95,9 @@ def is_fallen(root_z: float, trunk_up_z: float) -> bool:
 
 
 def has_fallen(obs: Obs) -> bool:
-    """Return True if trunk height or uprightness violates standing thresholds."""
+    """Return True if trunk height or uprightness violates standing thresholds (sim only)."""
+    if obs.root_z is None:
+        raise ValueError("obs.root_z is required for sim fall detection")
     return is_fallen(obs.root_z, obs.trunk_up_z)
 
 

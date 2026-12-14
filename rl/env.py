@@ -23,7 +23,6 @@ from rl.spec import (
     apply_residual,
     base_targets,
     build_obs,
-    imu,
     make_reference_gaits,
 )
 from sim.duck import build_model
@@ -193,7 +192,7 @@ class _WorkerState:
         self.start_x = float(d.xpos[hal.base_id, 0])
         self.prev_fx = 0.5 * float(d.xpos[slot.lf_id, 0] + d.xpos[slot.rf_id, 0])
         self.prev_fy = 0.5 * float(d.xpos[slot.lf_id, 1] + d.xpos[slot.rf_id, 1])
-        return build_obs(hal, self.prev_a, 0.0, self.cmd)
+        return build_obs(hal.read_obs(), self.prev_a, 0.0, self.cmd)
 
     def _sample_pushes(self) -> list[Push]:
         """Sample up to 3 non-overlapping trunk pushes (>= 1.5 s apart) in random directions."""
@@ -264,13 +263,12 @@ class _WorkerState:
         ep_rms_ratio = (
             math.sqrt(float(np.max(self.ep_max_sq_by_joint)) / n_meas) if n_meas else 0.0
         )
-        proj_g, _ = imu(hal)
         capped_now = min(self.ep_peak_pct, 60.0)
         capped_prev = max(44.0, min(prev_ep_peak_pct, 60.0))
         reward = _compute_reward(
             cmd_vx=self.cmd[0],
             upright=max(0.0, (obs_hal.trunk_up_z - 0.88) / 0.12),
-            proj_g=proj_g,
+            proj_g=obs_hal.gravity,
             vx_feet=vx_feet,
             vy_feet=vy_feet,
             yaw_rate=float(d.qvel[5]),
@@ -289,7 +287,7 @@ class _WorkerState:
 
         self.ep_return += reward
         self.prev_a[:] = a_clipped
-        final_obs = next_obs = build_obs(hal, self.prev_a, t_rel_next, self.cmd)
+        final_obs = next_obs = build_obs(obs_hal, self.prev_a, t_rel_next, self.cmd)
 
         episodes: list[dict[str, Any]] = []
         if terminated or truncated:

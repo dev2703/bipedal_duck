@@ -152,7 +152,7 @@ def test_crc8_poly_07_check_value_and_golden_frame() -> None:
         ("HB", ("42",)),
         ("ANT", ("1000", "2000")),
         ("FOOT", ("1", "0", "1")),
-        ("IMU", ("0.00000", "0.00000", "0.70711", "0.70711", "12")),
+        ("IMU", ("0.00000", "0.00000", "0.70711", "0.70711", "0.10000", "-0.2", "3e-05", "12")),
         ("FAULT", ("1", "hb_timeout")),
     ],
 )
@@ -246,6 +246,109 @@ def test_bno085_rejects_malformed_packets(raw: bytes, match: str) -> None:
         bno085.parse_rotation_vector(raw)
 
 
+def _gyro_report(x: int, y: int, z: int, report_id: int = 0x02) -> bytes:
+    return struct.pack("<BBBBhhh", report_id, 0, 3, 0, x, y, z)
+
+
+def test_gyro_report_constants_and_q9_scaling() -> None:
+    assert (bno085.REPORT_GYRO, bno085.GYRO_LEN, bno085.GYRO_Q) == (0x02, 10, 9)
+    report = _gyro_report(512, -256, 1)  # Q9: 512 raw = 1 rad/s
+    assert len(report) == bno085.GYRO_LEN
+    assert bno085.parse_gyro_report(report) == (1.0, -0.5, 1 / 512)
+    timebase = bytes([0xFB, 1, 2, 3, 4])
+    assert bno085.parse_gyro_report(timebase + report) == (1.0, -0.5, 1 / 512)
+    for channel in (3, 4, 5):
+        assert bno085.parse_gyro(_shtp(channel, report)) == (1.0, -0.5, 1 / 512)
+    assert bno085.parse_gyro(_shtp(3, timebase + report)) == (1.0, -0.5, 1 / 512)
+
+
+def test_build_gyro_report_layout_round_trip_and_clamp() -> None:
+    report = bno085.build_gyro_report(1.0, -0.5, 0.25, seq=0x1FF, status=0x103)
+    assert struct.unpack("<BBBBhhh", report) == (0x02, 0xFF, 0x03, 0, 512, -256, 128)
+    assert bno085.parse_gyro_report(report) == (1.0, -0.5, 0.25)
+    rounded = bno085.parse_gyro_report(bno085.build_gyro_report(0.4 / 512, 1.6 / 512, -1.6 / 512))
+    assert rounded == (0.0, 2 / 512, -2 / 512)  # nearest Q9 LSB
+    clamped = bno085.parse_gyro_report(bno085.build_gyro_report(100.0, -100.0, 0.0))
+    assert clamped == (32767 / 512, -32768 / 512, 0.0)
+
+
+@pytest.mark.parametrize(
+    ("raw", "match"),
+    [
+        (b"\x04\x00\x03", "shorter than 4-byte header"),
+        (bytes([30, 0, 3, 0]) + _gyro_report(0, 0, 0), "SHTP truncated"),
+        (_shtp(2, _gyro_report(0, 0, 0)), "sensor-report channel"),
+        (_shtp(6, _gyro_report(0, 0, 0)), "sensor-report channel"),
+        (_shtp(3, _gyro_report(0, 0, 0)[:9]), "gyroscope report truncated"),
+        (_shtp(3, bytes([0xFB, 1, 2, 3, 4]) + _gyro_report(0, 0, 0)[:9]), "gyroscope report trunc"),
+        (_shtp(3, _gyro_report(0, 0, 0, report_id=0x01)), "not a gyroscope report: 0x01"),
+        (_shtp(3, _rv_report(0, 0, 0, 16384, 0)), "not a gyroscope report: 0x05"),
+    ],
+)
+def test_gyro_rejects_malformed_packets(raw: bytes, match: str) -> None:
+    with pytest.raises(ValueError, match=match):
+        bno085.parse_gyro(raw)
+
+
+def test_rotation_vector_parser_rejects_gyro_packets() -> None:
+    """The single-report parsers reject each other's reports (batches use parse_sensor_reports)."""
+    with pytest.raises(ValueError, match="rotation vector report truncated"):
+        bno085.parse_rotation_vector(_shtp(3, _gyro_report(512, 0, 0)))
+    padded = _gyro_report(512, 0, 0) + bytes(4)  # long enough, but still the wrong report ID
+    with pytest.raises(ValueError, match="not a rotation vector report: 0x02"):
+        bno085.parse_rotation_vector(_shtp(3, padded))
+
+
+TIMEBASE = bytes([0xFB, 1, 2, 3, 4])
+UNIT_RV = _rv_report(0, 0, 8192, 8192, 0)  # normalises to (0, 0, sqrt(0.5), sqrt(0.5))
+QUAT = (0.0, 0.0, 0.5**0.5, 0.5**0.5)
+GYRO = _gyro_report(512, -256, 1)  # (1.0, -0.5, 1/512) rad/s
+RATES = (1.0, -0.5, 1 / 512)
+
+
+@pytest.mark.parametrize(
+    ("payload", "want_quat", "want_gyro"),
+    [
+        pytest.param(UNIT_RV + GYRO, QUAT, RATES, id="rot_gyro"),
+        pytest.param(GYRO + UNIT_RV, QUAT, RATES, id="gyro_rot"),
+        pytest.param(TIMEBASE + UNIT_RV + GYRO, QUAT, RATES, id="timebase_first"),
+        pytest.param(GYRO + TIMEBASE + UNIT_RV, QUAT, RATES, id="timebase_middle"),
+        pytest.param(UNIT_RV, QUAT, None, id="rot_only"),
+        pytest.param(GYRO, None, RATES, id="gyro_only"),
+        pytest.param(UNIT_RV + bytes([0x01, 0, 0, 0]), QUAT, None, id="trailing_unknown"),
+        pytest.param(
+            _rv_report(16384, 0, 0, 0, 0) + UNIT_RV, QUAT, None, id="repeat_last_wins"
+        ),
+    ],
+)
+def test_parse_sensor_reports_walks_batched_reports(payload, want_quat, want_gyro) -> None:
+    quat, gyro = bno085.parse_sensor_reports(_shtp(3, payload))
+    assert quat == (None if want_quat is None else pytest.approx(want_quat))
+    assert gyro == want_gyro
+
+
+@pytest.mark.parametrize(
+    ("payload", "match"),
+    [
+        pytest.param(bytes([0x01, 0, 0, 0]) + UNIT_RV, "unknown sensor report: 0x01", id="lead"),
+        pytest.param(UNIT_RV[:13], "sensor report 0x05 truncated", id="rot_truncated"),
+        pytest.param(UNIT_RV + GYRO[:9], "sensor report 0x02 truncated", id="gyro_truncated"),
+        pytest.param(TIMEBASE[:3], "sensor report 0xFB truncated", id="timebase_truncated"),
+        pytest.param(_rv_report(0, 0, 0, 0, 0) + GYRO, "zero-norm", id="zero_quat"),
+        pytest.param(TIMEBASE, "no rotation vector or gyroscope", id="timebase_only"),
+        pytest.param(b"", "no rotation vector or gyroscope", id="empty"),
+    ],
+)
+def test_parse_sensor_reports_rejects_malformed(payload: bytes, match: str) -> None:
+    with pytest.raises(ValueError, match=match):
+        bno085.parse_sensor_reports(_shtp(3, payload))
+
+
+def test_parse_sensor_reports_rejects_non_sensor_channel() -> None:
+    with pytest.raises(ValueError, match="sensor-report channel"):
+        bno085.parse_sensor_reports(_shtp(2, UNIT_RV + GYRO))
+
+
 def test_imu_staleness_threshold() -> None:
     assert bno085.is_stale(None, 0)
     assert not bno085.is_stale(0, 100)
@@ -279,34 +382,92 @@ def test_host_bridge_sends_hb_and_ant_frames() -> None:
     assert decoded == [("HB", ("0",)), ("HB", ("1",)), ("HB", ("2",)), ("ANT", ("1700", "1300"))]
 
 
+IMU_FIELDS = ("0.00000", "0.00000", "0.70711", "0.70711", "0.10000", "-0.20000", "0.30000", 12)
+
+
 def test_host_bridge_decodes_telemetry_and_counts_bad_frames() -> None:
     stream = FakeSerial([
         protocol.encode("FOOT", 1, 0, 1),
         b"FOOT,1,0,1*00\n",  # bad CRC
-        b"IMU,0,0,0,1,5\n",  # missing '*'
+        b"IMU,0,0,0,1,0,0,0,5\n",  # missing '*'
         _with_crc(b"BOGUS,1"),  # unknown type
         protocol.encode("FOOT", 1, 0),  # valid CRC, wrong field count
-        protocol.encode("IMU", "nan?", 0, 0, 1, 5),  # non-numeric field
-        protocol.encode("IMU", "0.00000", "0.00000", "0.70711", "0.70711", 12),
+        protocol.encode("IMU", "nan?", 0, 0, 1, 0, 0, 0, 5),  # non-numeric field
+        protocol.encode("IMU", "0.00000", "0.00000", "0.70711", "0.70711", 12),  # legacy 5-field
+        protocol.encode("IMU", 0, 0, 0, 1, "inf", 0, 0, 5),  # non-finite gyro
+        protocol.encode("IMU", 0, 0, 0, 1, 0, 0, 0, "5.5"),  # non-integer age_ms
+        protocol.encode("IMU", *IMU_FIELDS),
         protocol.encode("FAULT", 1, "hb_timeout"),
     ])
     bridge = PicoHostBridge(stream)
     messages = bridge.poll()
-    assert bridge.bad_frames == 5
+    assert bridge.bad_frames == 8
     assert [m[0] for m in messages] == ["FOOT", "IMU", "FAULT"]
     assert bridge.foot == (True, False, True)
-    assert bridge.imu == pytest.approx((0.0, 0.0, 0.70711, 0.70711, 12))
-    assert isinstance(bridge.imu[4], int)
+    assert bridge.imu == pytest.approx((0.0, 0.0, 0.70711, 0.70711, 0.1, -0.2, 0.3, 12))
+    assert len(bridge.imu) == 8 and isinstance(bridge.imu[7], int)
     assert bridge.fault == (True, "hb_timeout")
     assert bridge.poll() == []
+
+
+def test_host_bridge_keeps_last_good_imu_when_later_frames_are_rejected() -> None:
+    stream = FakeSerial([
+        protocol.encode("IMU", *IMU_FIELDS),
+        protocol.encode("IMU", "0.00000", "0.00000", "0.70711", "0.70711", 3),  # legacy 5-field
+        protocol.encode("IMU", 0, 0, 0, 1, 0, "nan", 0, 3),  # non-finite gyro
+    ])
+    bridge = PicoHostBridge(stream)
+    assert [m[0] for m in bridge.poll()] == ["IMU"]
+    assert bridge.bad_frames == 2
+    assert bridge.imu == pytest.approx((0.0, 0.0, 0.70711, 0.70711, 0.1, -0.2, 0.3, 12))
+
+
+@pytest.mark.parametrize(
+    ("fields", "match"),
+    [
+        ((0, 0, 0, 1, 5), "IMU needs 8 fields"),  # legacy quaternion-only frame
+        ((0, 0, 0, 1, 0, 0, 0, 0, 5), "IMU needs 8 fields"),
+        (("nan", 0, 0, 1, 0, 0, 0, 5), "finite"),
+        ((0, "inf", 0, 1, 0, 0, 0, 5), "finite"),
+        ((0, 0, 0, 1, "nan", 0, 0, 5), "finite"),
+        ((0, 0, 0, 1, 0, "-inf", 0, 5), "finite"),
+        ((0, 0, 0, 1, 0, 0, "inf", 5), "finite"),
+    ],
+)
+def test_host_bridge_rejects_bad_imu_frames(fields: tuple, match: str) -> None:
+    with pytest.raises(ValueError, match=match):
+        PicoHostBridge.parse(protocol.encode("IMU", *fields))
+    bridge = PicoHostBridge(FakeSerial([protocol.encode("IMU", *fields)]))
+    assert bridge.poll() == [] and bridge.imu is None and bridge.bad_frames == 1
+
+
+@pytest.mark.parametrize(
+    ("fields", "match"),
+    [
+        pytest.param((0, 0, 0, 0, 0, 0, 0, 5), "not unit", id="zero_quat"),
+        pytest.param((0, 0, 0, 0.98, 0, 0, 0, 5), "not unit", id="norm_0.98"),
+        pytest.param((0, 0, 0, 2, 0, 0, 0, 5), "not unit", id="norm_2"),
+        pytest.param((0, 0, 0, 1, 0, 0, 0, -1), "age_ms must be >= 0", id="negative_age"),
+    ],
+)
+def test_host_bridge_rejects_non_unit_quat_and_negative_age(fields: tuple, match: str) -> None:
+    with pytest.raises(ValueError, match=match):
+        PicoHostBridge.parse(protocol.encode("IMU", *fields))
+    stream = FakeSerial([protocol.encode("IMU", *IMU_FIELDS), protocol.encode("IMU", *fields)])
+    bridge = PicoHostBridge(stream)
+    assert [m[0] for m in bridge.poll()] == ["IMU"] and bridge.bad_frames == 1
+    assert bridge.imu == pytest.approx((0.0, 0.0, 0.70711, 0.70711, 0.1, -0.2, 0.3, 12))
+
+
+def test_host_bridge_accepts_near_unit_quaternion() -> None:
+    _, imu = PicoHostBridge.parse(protocol.encode("IMU", 0, 0, 0, 1.009, 0, 0, 0, 0))
+    assert imu == (0.0, 0.0, 0.0, 1.009, 0.0, 0.0, 0.0, 0)
 
 
 def test_host_bridge_rejects_malformed_values() -> None:
     for frame in (
         protocol.encode("FOOT", 2, 0, 0),
         protocol.encode("FOOT", "", 0, 0),
-        protocol.encode("IMU", "nan", 0, 0, 1, 5),
-        protocol.encode("IMU", 0, "inf", 0, 1, 5),
     ):
         with pytest.raises(ValueError):
             PicoHostBridge.parse(frame)
@@ -321,7 +482,14 @@ def test_host_bridge_rejects_malformed_values() -> None:
 
 
 # -- MicroPython & RP2350 E9 invariants -----------------------------------------------------
-@pytest.mark.parametrize("module", ["controller", "protocol", "bno085", "pins"])
+PURE_MODULES = sorted(p.stem for p in PICO_DIR.glob("*.py") if p.stem != "main")
+
+
+def test_pure_module_list_covers_firmware() -> None:
+    assert {"bno085", "controller", "host_bridge", "pins", "protocol"} <= set(PURE_MODULES)
+
+
+@pytest.mark.parametrize("module", PURE_MODULES)
 def test_micropython_modules_avoid_cpython_only_imports(module: str) -> None:
     tree = ast.parse((PICO_DIR / f"{module}.py").read_text())
     imported = set()
@@ -366,3 +534,18 @@ def test_main_only_drives_fault_led_as_gpio_output() -> None:
     outputs = _pin_calls(tree, "OUT")
     assert len(outputs) == 1
     assert "fault_led" in ast.unparse(outputs[0].args[0])
+
+
+def test_main_enables_both_reports_and_sends_8_field_imu_frames() -> None:
+    tree = ast.parse((PICO_DIR / "main.py").read_text())
+    encodes = [
+        n for n in ast.walk(tree)
+        if isinstance(n, ast.Call) and ast.unparse(n.func) == "protocol.encode"
+        and isinstance(n.args[0], ast.Constant) and n.args[0].value == "IMU"
+    ]
+    assert len(encodes) == 1 and len(encodes[0].args) == 1 + 8
+    src = ast.unparse(tree)
+    assert "bno085.REPORT_ROTATION_VECTOR" in src and "bno085.REPORT_GYRO" in src
+    calls = {ast.unparse(n.func) for n in ast.walk(tree) if isinstance(n, ast.Call)}
+    assert "bno085.parse_sensor_reports" in calls  # one parser for batched rot+gyro packets
+    assert not calls & {"bno085.parse_rotation_vector", "bno085.parse_gyro"}

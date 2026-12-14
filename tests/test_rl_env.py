@@ -4,6 +4,7 @@ import json
 import math
 import subprocess
 import sys
+from dataclasses import replace
 from pathlib import Path
 
 import mujoco
@@ -25,13 +26,12 @@ from rl.spec import (
     apply_residual,
     base_targets,
     build_obs,
-    imu,
     make_reference_gaits,
     ref_targets,
 )
 from rl.train_modal import ARTIFACTS_DIR, _compute_gae, _parse_args
 from sim.duck import build_model
-from sim.hal import ANTENNA_JOINTS, CROUCH_POSE, HEAD_JOINTS, JOINTS, RAMP_S, SimHAL
+from sim.hal import ANTENNA_JOINTS, CROUCH_POSE, HEAD_JOINTS, JOINTS, RAMP_S, Obs, SimHAL
 from sim.lqr import settle
 
 # 41-dim obs layout: proj_g | gyro | leg_q - crouch | leg_qd | prev_a | phase(sin, cos) | cmd.
@@ -52,7 +52,7 @@ def hal(model: mujoco.MjModel) -> SimHAL:
 
 
 def _obs(hal: SimHAL, t_rel: float = 0.0) -> np.ndarray:
-    return build_obs(hal, np.zeros(ACTION_DIM), t_rel, (0, 0, 0))
+    return build_obs(hal.read_obs(), np.zeros(ACTION_DIM), t_rel, (0, 0, 0))
 
 
 # --- rl.spec ---------------------------------------------------------------------------------
@@ -68,19 +68,20 @@ def test_contract_dims_and_leg_index() -> None:
     assert all(j.startswith(("left_", "right_")) and "antenna" not in j for j in LEG_JOINTS)
 
 
-def test_imu_upright_at_rest_and_tilted(model: mujoco.MjModel) -> None:
+def test_obs_imu_upright_at_rest_and_tilted(model: mujoco.MjModel) -> None:
     eq = settle(model, expected_mode="position")
-    proj_g, gyro = imu(eq)
-    np.testing.assert_allclose(proj_g, (0.0, 0.0, -1.0), atol=0.05)
-    np.testing.assert_allclose(gyro, 0.0, atol=1e-9)
+    rest = eq.read_obs()
+    np.testing.assert_allclose(rest.gravity, (0.0, 0.0, -1.0), atol=0.05)
+    np.testing.assert_allclose(rest.gyro, 0.0, atol=1e-9)
+    np.testing.assert_allclose(_obs(eq)[:6], np.concatenate([rest.gravity, rest.gyro]), atol=1e-7)
 
     eq.data.qpos[3:7] = (math.cos(math.pi / 4), math.sin(math.pi / 4), 0.0, 0.0)  # +90 deg about x
-    np.testing.assert_allclose(imu(eq)[0], (0.0, -1.0, 0.0), atol=1e-9)
+    np.testing.assert_allclose(eq.read_obs().gravity, (0.0, -1.0, 0.0), atol=1e-9)
 
 
 def test_build_obs_layout_and_dtype(hal: SimHAL) -> None:
     prev_a = np.linspace(-1.0, 1.0, ACTION_DIM)
-    obs = build_obs(hal, prev_a, 0.0, COMMANDS["walk"])
+    obs = build_obs(hal.read_obs(), prev_a, 0.0, COMMANDS["walk"])
     assert obs.shape == (OBS_DIM,) and obs.dtype == np.float32
     np.testing.assert_allclose(obs[PREV], prev_a, atol=1e-6)
     np.testing.assert_allclose(obs[CMD], COMMANDS["walk"], atol=1e-7)
@@ -133,7 +134,46 @@ def test_build_obs_phase_wraps_at_gait_period(hal: SimHAL) -> None:
 )
 def test_build_obs_rejects_bad_inputs(hal: SimHAL, prev_a, t_rel, cmd, period) -> None:
     with pytest.raises(ValueError):
-        build_obs(hal, prev_a, t_rel, cmd, period)
+        build_obs(hal.read_obs(), prev_a, t_rel, cmd, period)
+
+
+_ZQ = np.zeros(len(JOINTS))
+_HW_OBS = Obs(
+    t=0.0,
+    qpos=_ZQ,
+    qvel=_ZQ,
+    torque=_ZQ,
+    root_z=None,
+    trunk_up_z=0.9,
+    gravity=np.array([0.1, -0.2, -0.9]),
+    gyro=np.array([0.5, -0.25, 1.5]),
+)
+
+
+def test_build_obs_copies_obs_gravity_and_gyro() -> None:
+    out = build_obs(_HW_OBS, np.zeros(ACTION_DIM), 0.0, COMMANDS["stand"])
+    np.testing.assert_allclose(out[:3], _HW_OBS.gravity, atol=1e-7)
+    np.testing.assert_allclose(out[3:6], _HW_OBS.gyro, atol=1e-7)
+    np.testing.assert_allclose(out[Q], -CROUCH_LEG, atol=1e-7)
+
+
+@pytest.mark.parametrize(
+    ("field", "value", "match"),
+    [
+        ("gravity", None, "obs.gravity"),
+        ("gyro", None, "obs.gyro"),
+        ("gravity", np.zeros(2), "obs.gravity"),
+        ("gravity", np.zeros((3, 1)), "obs.gravity"),
+        ("gravity", np.array([0.0, np.nan, -1.0]), "obs.gravity"),
+        ("gravity", np.array([True, False, True]), "obs.gravity"),
+        ("gyro", np.zeros(4), "obs.gyro"),
+        ("gyro", np.array([0.0, np.inf, 0.0]), "obs.gyro"),
+        ("gyro", [0.0, True, 0.0], "obs.gyro"),
+    ],
+)
+def test_build_obs_rejects_missing_or_bad_imu(field: str, value, match: str) -> None:
+    with pytest.raises(ValueError, match=match):
+        build_obs(replace(_HW_OBS, **{field: value}), np.zeros(ACTION_DIM), 0.0, (0, 0, 0))
 
 
 def test_ref_targets_commands(model: mujoco.MjModel) -> None:
@@ -321,6 +361,13 @@ assert table.targets(0.0) == dict(zip(JOINTS, q[0].tolist(), strict=True))
 base = base_targets(0.25, COMMANDS["walk"], {{"walk": table}})
 out = apply_residual(base, np.full(len(LEG_JOINTS), 2.0))
 assert all(out[j] == base[j] + 0.25 for j in LEG_JOINTS)
+from rl.spec import OBS_DIM, build_obs
+from sim.hal import Obs
+z = np.zeros(len(JOINTS))
+obs = Obs(0.0, z, z, z, None, 1.0, np.array([0.0, 0.0, -1.0]), np.array([0.1, -0.2, 0.3]))
+vec = build_obs(obs, np.zeros(len(LEG_JOINTS)), 0.25, COMMANDS["walk"])
+assert vec.shape == (OBS_DIM,) and vec.dtype == np.float32
+assert np.allclose(vec[:6], [0.0, 0.0, -1.0, 0.1, -0.2, 0.3])
 assert "sim.gait" not in sys.modules and sys.modules["mujoco"] is None
 print("MUJOCO_FREE_OK")
 """

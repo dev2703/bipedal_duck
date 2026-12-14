@@ -5,8 +5,10 @@ import pkgutil
 
 import pytest
 
-PACKAGES = ["sim", "scripts", "electronics", "firmware", "studio", "cad", "blender", "rl"]
-OPTIONAL = {"build123d", "trimesh", "onnx", "onnxruntime", "bpy"}
+PACKAGES = [
+    "sim", "scripts", "electronics", "firmware", "studio", "cad", "blender", "rl", "runtime",
+]
+OPTIONAL = {"build123d", "trimesh", "onnx", "onnxruntime", "bpy", "serial"}
 MICROPYTHON = {"machine", "utime", "micropython", "ustruct", "uos", "rp2", "network"}
 ON_DEVICE_FLAT = {"firmware.pico2.main": {"bno085", "controller", "protocol", "pins"}}
 

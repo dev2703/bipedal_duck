@@ -83,7 +83,8 @@ def eval_scenario(
     if steps < 1:
         raise ValueError(f"duration_s ({duration_s}) yields < 1 control step at dt={hal.dt}")
 
-    t0 = hal.read_obs().t
+    obs = hal.read_obs()
+    t0 = obs.t
     gaits = make_reference_gaits(model)
     base_adr = int(model.jnt_qposadr[model.body_jntadr[hal.base_id]])
     start_x = float(hal.data.qpos[base_adr])
@@ -97,7 +98,7 @@ def eval_scenario(
     for k in range(steps):
         t_rel = hal.data.time - t0
         if k % SUBSTEPS == 0:
-            prev_a = policy.act(build_obs(hal, prev_a, t_rel, cmd))
+            prev_a = policy.act(build_obs(obs, prev_a, t_rel, cmd))
             hal.apply_targets(apply_residual(base_targets(t_rel, cmd, gaits), prev_a))
         fx, fy = push_at(t_rel, pushes)
         hal.data.xfrc_applied[hal.trunk_id, :2] = (fx, fy)
