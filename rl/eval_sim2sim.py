@@ -4,7 +4,6 @@ Validates ONNX + SimHAL + portable observations + 50 Hz zero-order hold; it is n
 cross-engine sim-to-sim transfer test.
 """
 
-import math
 from collections.abc import Sequence
 from typing import NamedTuple, Protocol
 
@@ -20,16 +19,16 @@ from rl.spec import (
     build_obs,
     make_reference_gaits,
 )
-from sim.duck import RAMP_S, build_model
-from sim.hal import JOINTS
+from sim.duck import build_model
+from sim.hal import RAMP_S, require_real
 from sim.lqr import settle
 from sim.rollout import (
     DEFAULT_PUSHES,
     MAX_PEAK_PCT,
     MAX_RMS_PCT,
     Push,
+    StallMeter,
     has_fallen,
-    max_pct,
     push_at,
 )
 
@@ -76,8 +75,7 @@ def eval_scenario(
     gating: bool = True,
 ) -> ScenarioResult:
     """Roll `policy` from the settled crouch for `duration_s` and score it against the gates."""
-    if isinstance(duration_s, bool) or not math.isfinite(duration_s) or duration_s <= 0.0:
-        raise ValueError(f"duration_s must be finite and > 0, got {duration_s!r}")
+    duration_s = require_real(duration_s, "duration_s", gt=0.0)
 
     model = build_model("position", head_delta_kg=head_delta_kg)
     hal = settle(model, "position")
@@ -91,8 +89,7 @@ def eval_scenario(
     start_x = float(hal.data.qpos[base_adr])
 
     measure_start = int(RAMP_S / hal.dt)
-    peak = np.zeros(len(JOINTS))
-    sq_force = np.zeros(len(JOINTS))
+    meter = StallMeter()
     prev_a = np.zeros(ACTION_DIM, dtype=np.float32)
     fell = self_col = False
     upright_s = duration_s
@@ -106,18 +103,16 @@ def eval_scenario(
         hal.data.xfrc_applied[hal.trunk_id, :2] = (fx, fy)
         mujoco.mj_step(model, hal.data)
         self_col = self_col or hal.has_self_collision()
+        obs = hal.read_obs()
         if k >= measure_start:
-            force = np.abs(hal.data.actuator_force[hal.act_ids])
-            peak = np.maximum(peak, force)
-            sq_force += force * force
-        if has_fallen(hal.read_obs()):
+            meter.add(obs.torque)
+        if has_fallen(obs):
             fell, upright_s = True, hal.data.time - t0
             break
     hal.data.xfrc_applied[hal.trunk_id, :2] = 0.0
 
-    n_meas = max(1, k + 1 - measure_start)
-    peak_pct, peak_joint = max_pct(peak)
-    rms_pct, rms_joint = max_pct(np.sqrt(sq_force / n_meas))
+    peak_pct, peak_joint = meter.peak_pct()
+    rms_pct, rms_joint = meter.rms_pct()
     dist_x = float(hal.data.qpos[base_adr]) - start_x
     warned = bool(hal.sim_warnings())
     passed = (

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import contextlib
 import copy
 import math
 import multiprocessing as mp
@@ -25,15 +26,17 @@ from rl.spec import (
     imu,
     make_reference_gaits,
 )
-from sim.duck import RAMP_S, build_model
+from sim.duck import build_model
 from sim.gait import ReferenceGait
-from sim.hal import JOINTS, STALL_ARR, SimHAL
+from sim.hal import JOINTS, RAMP_S, STALL_ARR, SimHAL
 from sim.lqr import settle
 from sim.rollout import PUSH_DUR_S, PUSH_N, Push, is_fallen, push_at
 
 _CTRL_DT = 1.0 / CTRL_HZ
 _STATE_SPEC = mujoco.mjtState.mjSTATE_FULLPHYSICS
 _DEFAULT_PAYLOADS = (0.0, 0.05)
+_COMMANDS = (COMMANDS["stand"], COMMANDS["walk"])
+_CMD_PROBS = np.array([0.3, 0.7], dtype=np.float64)
 
 
 @dataclass
@@ -59,7 +62,6 @@ class _SlotModel:
     hal: SimHAL
     lf_id: int
     rf_id: int
-    floor_id: int
 
 
 def _compute_reward(
@@ -117,16 +119,8 @@ def _compute_reward(
     p_yaw = 0.15 * (yaw_rate**2)
     return max(
         -12.0,
-        1.5 * upright
-        + r_vel
-        + r_contact
-        + r_ori
-        - p_peak
-        - p_rms
-        - p_torque
-        - p_action_rate
-        - p_stand_action
-        - p_yaw,
+        1.5 * upright + r_vel + r_contact + r_ori
+        - p_peak - p_rms - p_torque - p_action_rate - p_stand_action - p_yaw,
     )
 
 
@@ -136,96 +130,69 @@ class _WorkerState:
     def __init__(
         self,
         contexts: dict[float, _BaseContext],
-        commands: tuple[tuple[float, float, float], ...],
-        cmd_probs: np.ndarray,
         max_episode_steps: int,
         randomize: bool,
         seed_seq: np.random.SeedSequence,
     ) -> None:
         self.slots: dict[float, _SlotModel] = {}
         for delta, ctx in contexts.items():
-            m_copy = copy.copy(ctx.model)
-            ids = [
-                mujoco.mj_name2id(m_copy, mujoco.mjtObj.mjOBJ_BODY, name)
-                for name in ("foot_assembly", "foot_assembly_2", "floor")
+            m = copy.copy(ctx.model)
+            feet = [
+                mujoco.mj_name2id(m, mujoco.mjtObj.mjOBJ_BODY, name)
+                for name in ("foot_assembly", "foot_assembly_2")
             ]
-            if min(ids) < 0:
-                raise ValueError(f"Missing foot/floor body in model (ids={ids})")
-            self.slots[delta] = _SlotModel(
-                ctx=ctx,
-                model=m_copy,
-                hal=SimHAL(m_copy),
-                lf_id=ids[0],
-                rf_id=ids[1],
-                floor_id=ids[2],
-            )
-        self.payload_keys = tuple(contexts.keys())
-        self.commands = commands
-        self.cmd_probs = cmd_probs
+            if min(feet) < 0:
+                raise ValueError(f"Missing foot body in model (ids={feet})")
+            self.slots[delta] = _SlotModel(ctx, m, SimHAL(m), *feet)
+        self.payload_keys = tuple(contexts)
         self.max_episode_steps = max_episode_steps
         self.randomize = randomize
         self.rng = np.random.default_rng(seed_seq)
 
         self.active_payload = self.payload_keys[0]
-        self.cmd: tuple[float, float, float] = self.commands[0]
-        self.step_count = 0
+        self.cmd: tuple[float, float, float] = _COMMANDS[0]
+        self.step_count = self.ep_meas_substeps = 0
+        self.start_x = self.prev_fx = self.prev_fy = 0.0
+        self.ep_return = self.ep_peak_pct = 0.0
         self.prev_a = np.zeros(ACTION_DIM, dtype=np.float64)
-        self.start_x = 0.0
-        self.prev_fx = 0.0
-        self.prev_fy = 0.0
-        self.ep_return = 0.0
-        self.ep_peak_pct = 0.0
         self.ep_max_sq_by_joint = np.zeros(len(JOINTS), dtype=np.float64)
-        self.ep_meas_substeps = 0
         self.pushes: list[Push] = []
 
     def reset_episode(self) -> np.ndarray:
         """Sample command & domain randomization, restore settled state, and return obs."""
+        p_idx = c_idx = 0
         if self.randomize:
             p_idx = int(self.rng.integers(len(self.payload_keys)))
-            self.active_payload = self.payload_keys[p_idx]
-            c_idx = int(self.rng.choice(len(self.commands), p=self.cmd_probs))
-            self.cmd = self.commands[c_idx]
-        else:
-            self.active_payload = self.payload_keys[0]
-            self.cmd = self.commands[0]
+            c_idx = int(self.rng.choice(len(_COMMANDS), p=_CMD_PROBS))
+        self.active_payload, self.cmd = self.payload_keys[p_idx], _COMMANDS[c_idx]
 
         slot = self.slots[self.active_payload]
-        ctx = slot.ctx
-        hal = slot.hal
-        m = slot.model
+        ctx, m, hal = slot.ctx, slot.model, slot.hal
+        d = hal.data
 
-        if self.randomize:
-            fric_scale = float(self.rng.uniform(0.8, 1.2))
-            kp_scale = float(self.rng.uniform(0.9, 1.1))
-            m.geom_friction[:] = ctx.base_friction * fric_scale
-            m.actuator_gainprm[hal.act_ids, 0] = ctx.base_gainprm0 * kp_scale
-            m.actuator_biasprm[hal.act_ids, 1] = ctx.base_biasprm1 * kp_scale
-        else:
-            m.geom_friction[:] = ctx.base_friction
-            m.actuator_gainprm[hal.act_ids, 0] = ctx.base_gainprm0
-            m.actuator_biasprm[hal.act_ids, 1] = ctx.base_biasprm1
+        fric_scale = float(self.rng.uniform(0.8, 1.2)) if self.randomize else 1.0
+        kp_scale = float(self.rng.uniform(0.9, 1.1)) if self.randomize else 1.0
+        m.geom_friction[:] = ctx.base_friction * fric_scale
+        m.actuator_gainprm[hal.act_ids, 0] = ctx.base_gainprm0 * kp_scale
+        m.actuator_biasprm[hal.act_ids, 1] = ctx.base_biasprm1 * kp_scale
 
-        mujoco.mj_setState(m, hal.data, ctx.settled_state, _STATE_SPEC)
-        hal.data.ctrl[:] = ctx.settled_ctrl
-        hal.data.xfrc_applied[:] = 0.0
+        mujoco.mj_setState(m, d, ctx.settled_state, _STATE_SPEC)
+        d.ctrl[:] = ctx.settled_ctrl
+        d.xfrc_applied[:] = 0.0
+        self.pushes = []
         if self.randomize:
-            hal.data.qpos[7:] += self.rng.uniform(-0.015, 0.015, size=len(JOINTS))
-            hal.data.qvel[:] += self.rng.uniform(-0.03, 0.03, size=m.nv)
+            d.qpos[7:] += self.rng.uniform(-0.015, 0.015, size=len(JOINTS))
+            d.qvel[:] += self.rng.uniform(-0.03, 0.03, size=m.nv)
             self.pushes = self._sample_pushes()
-        else:
-            self.pushes = []
-        mujoco.mj_forward(m, hal.data)
+        mujoco.mj_forward(m, d)
 
-        self.step_count = 0
+        self.step_count = self.ep_meas_substeps = 0
+        self.ep_return = self.ep_peak_pct = 0.0
         self.prev_a.fill(0.0)
-        self.start_x = float(hal.data.xpos[hal.base_id, 0])
-        self.prev_fx = 0.5 * float(hal.data.xpos[slot.lf_id, 0] + hal.data.xpos[slot.rf_id, 0])
-        self.prev_fy = 0.5 * float(hal.data.xpos[slot.lf_id, 1] + hal.data.xpos[slot.rf_id, 1])
-        self.ep_return = 0.0
-        self.ep_peak_pct = 0.0
         self.ep_max_sq_by_joint.fill(0.0)
-        self.ep_meas_substeps = 0
+        self.start_x = float(d.xpos[hal.base_id, 0])
+        self.prev_fx = 0.5 * float(d.xpos[slot.lf_id, 0] + d.xpos[slot.rf_id, 0])
+        self.prev_fy = 0.5 * float(d.xpos[slot.lf_id, 1] + d.xpos[slot.rf_id, 1])
         return build_obs(hal, self.prev_a, 0.0, self.cmd)
 
     def _sample_pushes(self) -> list[Push]:
@@ -241,63 +208,43 @@ class _WorkerState:
                 pushes.append(Push(start, PUSH_DUR_S, force))
         return pushes
 
-    def _ep_rms_ratio(self) -> float:
-        """Worst-joint RMS torque / stall over the post-ramp substeps (0.0 before any)."""
-        if self.ep_meas_substeps == 0:
-            return 0.0
-        return math.sqrt(float(np.max(self.ep_max_sq_by_joint)) / self.ep_meas_substeps)
-
     def step_episode(
         self, action: np.ndarray
     ) -> tuple[np.ndarray, float, bool, bool, dict[str, Any]]:
         """Execute one 50 Hz control step (10 physics substeps) and auto-reset on done."""
         slot = self.slots[self.active_payload]
-        ctx = slot.ctx
-        hal = slot.hal
-        m = slot.model
+        ctx, m, hal = slot.ctx, slot.model, slot.hal
         d = hal.data
-        lf_id, rf_id, floor_id = slot.lf_id, slot.rf_id, slot.floor_id
+        lf_id, rf_id = slot.lf_id, slot.rf_id
 
         a_clipped = np.clip(np.asarray(action, dtype=np.float64), -1.0, 1.0)
         t_rel = max(0.0, float(d.time) - ctx.t0)
         hal.apply_targets(apply_residual(base_targets(t_rel, self.cmd, ctx.gaits), a_clipped))
 
-        peak_pct = 0.0
-        sq_ratio_sum = 0.0
-        self_col = False
-        fell = False
+        peak_pct = sq_ratio_sum = 0.0
+        self_col = fell = False
         prev_ep_peak_pct = self.ep_peak_pct
         for _ in range(SUBSTEPS):
-            t_push = float(d.time) - ctx.t0
-            d.xfrc_applied[hal.trunk_id, :2] = push_at(t_push, self.pushes)
+            d.xfrc_applied[hal.trunk_id, :2] = push_at(float(d.time) - ctx.t0, self.pushes)
             mujoco.mj_step(m, d)
-            forces = np.abs(d.actuator_force[hal.act_ids])
-            ratios = forces / STALL_ARR
+            ratios = np.abs(d.actuator_force[hal.act_ids]) / STALL_ARR
             ratios_sq = ratios * ratios
             step_peak = float(np.max(ratios) * 100.0)
-            if step_peak > peak_pct:
-                peak_pct = step_peak
+            peak_pct = max(peak_pct, step_peak)
             sq_ratio_sum += float(np.mean(ratios_sq))
             if (float(d.time) - ctx.t0) >= RAMP_S:
-                if step_peak > self.ep_peak_pct:
-                    self.ep_peak_pct = step_peak
+                self.ep_peak_pct = max(self.ep_peak_pct, step_peak)
                 self.ep_max_sq_by_joint += ratios_sq
                 self.ep_meas_substeps += 1
-            if hal.has_self_collision():
-                self_col = True
-            root_z = float(d.xpos[hal.base_id, 2])
-            trunk_up_z = float(d.xmat[hal.trunk_id, 8])
-            if is_fallen(root_z, trunk_up_z):
-                fell = True
+            self_col |= hal.has_self_collision()
+            fell |= is_fallen(float(d.xpos[hal.base_id, 2]), float(d.xmat[hal.trunk_id, 8]))
 
         d.xfrc_applied[hal.trunk_id, :2] = 0.0
-        c_l = c_r = False
-        for con in d.contact[: d.ncon]:
-            pair = {int(m.geom_bodyid[con.geom1]), int(m.geom_bodyid[con.geom2])}
-            if pair == {lf_id, floor_id}:
-                c_l = True
-            elif pair == {rf_id, floor_id}:
-                c_r = True
+        bodies = m.geom_bodyid[d.contact.geom[: d.ncon]]  # (ncon, 2) body ids per contact
+        on_floor = (bodies == hal.floor_id).any(axis=1)
+        c_l, c_r = (
+            bool((on_floor & (bodies == foot).any(axis=1)).any()) for foot in (lf_id, rf_id)
+        )
         self.step_count += 1
 
         x_now = float(d.xpos[hal.base_id, 0])
@@ -306,26 +253,27 @@ class _WorkerState:
         vx_feet = (fx_now - self.prev_fx) / _CTRL_DT
         vy_feet = (fy_now - self.prev_fy) / _CTRL_DT
         self.prev_fx, self.prev_fy = fx_now, fy_now
-        yaw_rate = float(d.qvel[5])
 
         obs_hal = hal.read_obs()
         t_rel_next = max(0.0, obs_hal.t - ctx.t0)
-
         terminated = fell or self_col
         truncated = (not terminated) and (self.step_count >= self.max_episode_steps)
 
-        ep_rms_ratio = self._ep_rms_ratio()
-        upright = max(0.0, (obs_hal.trunk_up_z - 0.88) / 0.12)
+        # Worst-joint RMS torque / stall over the post-ramp substeps (0.0 before any).
+        n_meas = self.ep_meas_substeps
+        ep_rms_ratio = (
+            math.sqrt(float(np.max(self.ep_max_sq_by_joint)) / n_meas) if n_meas else 0.0
+        )
         proj_g, _ = imu(hal)
         capped_now = min(self.ep_peak_pct, 60.0)
         capped_prev = max(44.0, min(prev_ep_peak_pct, 60.0))
         reward = _compute_reward(
             cmd_vx=self.cmd[0],
-            upright=upright,
+            upright=max(0.0, (obs_hal.trunk_up_z - 0.88) / 0.12),
             proj_g=proj_g,
             vx_feet=vx_feet,
             vy_feet=vy_feet,
-            yaw_rate=yaw_rate,
+            yaw_rate=float(d.qvel[5]),
             phase=(t_rel_next / GAIT_PERIOD_S) % 1.0,
             t_rel_next=t_rel_next,
             c_l=c_l,
@@ -341,22 +289,22 @@ class _WorkerState:
 
         self.ep_return += reward
         self.prev_a[:] = a_clipped
-        final_obs = build_obs(hal, self.prev_a, t_rel_next, self.cmd)
+        final_obs = next_obs = build_obs(hal, self.prev_a, t_rel_next, self.cmd)
 
         episodes: list[dict[str, Any]] = []
-        next_obs = final_obs
         if terminated or truncated:
-            episode = {
-                "return": self.ep_return,
-                "length": self.step_count,
-                "peak_pct": self.ep_peak_pct,
-                "rms_pct": ep_rms_ratio * 100.0,
-                "dist_x": round(x_now - self.start_x, 4),
-                "fell": fell,
-                "self_col": self_col,
-                "cmd_vx": self.cmd[0],
-            }
-            episodes.append(episode)
+            episodes.append(
+                {
+                    "return": self.ep_return,
+                    "length": self.step_count,
+                    "peak_pct": self.ep_peak_pct,
+                    "rms_pct": ep_rms_ratio * 100.0,
+                    "dist_x": round(x_now - self.start_x, 4),
+                    "fell": fell,
+                    "self_col": self_col,
+                    "cmd_vx": self.cmd[0],
+                }
+            )
             next_obs = self.reset_episode()
 
         info = {"final_obs": final_obs, "episodes": episodes}
@@ -367,61 +315,54 @@ def _build_base_context(head_delta_kg: float) -> _BaseContext:
     """Compile model, settle equilibrium, snapshot state, and precompute gaits."""
     model = build_model("position", head_delta_kg=head_delta_kg)
     eq = settle(model, expected_mode="position")
-    state_size = mujoco.mj_stateSize(model, _STATE_SPEC)
-    settled_state = np.empty(state_size, dtype=np.float64)
+    settled_state = np.empty(mujoco.mj_stateSize(model, _STATE_SPEC), dtype=np.float64)
     mujoco.mj_getState(model, eq.data, settled_state, _STATE_SPEC)
-    gaits = make_reference_gaits(model)
     return _BaseContext(
         model=model,
         settled_state=settled_state,
         settled_ctrl=eq.data.ctrl.copy(),
         t0=float(eq.data.time),
-        gaits=gaits,
+        gaits=make_reference_gaits(model),
         base_friction=model.geom_friction.copy(),
         base_gainprm0=model.actuator_gainprm[eq.act_ids, 0].copy(),
         base_biasprm1=model.actuator_biasprm[eq.act_ids, 1].copy(),
     )
 
 
-def _mp_worker_loop(
-    conn: Any,
+def _make_workers(
     payloads_kg: tuple[float, ...],
-    commands: tuple[tuple[float, float, float], ...],
-    cmd_probs: np.ndarray,
     max_episode_steps: int,
     randomize: bool,
     seed_seqs: list[np.random.SeedSequence],
-) -> None:
+) -> list[_WorkerState]:
+    """One _WorkerState per seed, all sharing freshly built per-payload base contexts."""
+    contexts = {float(delta): _build_base_context(float(delta)) for delta in payloads_kg}
+    return [_WorkerState(contexts, max_episode_steps, randomize, seq) for seq in seed_seqs]
+
+
+def _apply(worker: _WorkerState, op: str, arg: Any) -> Any:
+    """Run one op on one env: "step" takes an action, "reset" an optional new SeedSequence."""
+    if op == "step":
+        return worker.step_episode(arg)
+    if op == "reset":
+        if arg is not None:
+            worker.rng = np.random.default_rng(arg)
+        return worker.reset_episode()
+    raise ValueError(f"Unknown worker command: {op!r}")
+
+
+def _mp_worker_loop(conn: Any, *worker_args: Any) -> None:
     """Process worker hosting one or more MuJoCo C environments cleanly free of the GIL."""
     try:
-        contexts = {float(delta): _build_base_context(float(delta)) for delta in payloads_kg}
-        workers = [
-            _WorkerState(
-                contexts=contexts,
-                commands=commands,
-                cmd_probs=cmd_probs,
-                max_episode_steps=max_episode_steps,
-                randomize=randomize,
-                seed_seq=seq,
-            )
-            for seq in seed_seqs
-        ]
+        workers = _make_workers(*worker_args)
         while True:
             try:
-                cmd, payload = conn.recv()
+                op, payloads = conn.recv()
             except EOFError:
                 break
-            if cmd == "reset":
-                if payload is not None:
-                    for w, seq in zip(workers, payload, strict=True):
-                        w.rng = np.random.default_rng(seq)
-                conn.send([w.reset_episode() for w in workers])
-            elif cmd == "step":
-                conn.send([w.step_episode(act) for w, act in zip(workers, payload, strict=True)])
-            elif cmd == "close":
+            if op == "close":
                 break
-            else:
-                raise ValueError(f"Unknown worker command: {cmd!r}")
+            conn.send([_apply(w, op, arg) for w, arg in zip(workers, payloads, strict=True)])
     finally:
         conn.close()
 
@@ -455,91 +396,67 @@ class VecDuckEnv:
         self._use_mp = bool(use_mp)
         self._closed = False
 
-        cmd_list = (COMMANDS["stand"], COMMANDS["walk"])
-        cmd_probs = np.array([0.3, 0.7], dtype=np.float64)
+        child_seqs = np.random.SeedSequence(int(seed)).spawn(self.num_envs)
 
-        self._seed = int(seed)
-        root_seq = np.random.SeedSequence(self._seed)
-        child_seqs = root_seq.spawn(self.num_envs)
-
-        if num_workers is not None:
-            self.num_workers = min(self.num_envs, int(num_workers))
-        else:
-            cpu_avail = (
-                len(os.sched_getaffinity(0))
-                if hasattr(os, "sched_getaffinity")
-                else (os.cpu_count() or 4)
-            )
-            self.num_workers = min(self.num_envs, max(1, cpu_avail))
+        cpu_avail = (
+            len(os.sched_getaffinity(0))
+            if hasattr(os, "sched_getaffinity")
+            else (os.cpu_count() or 4)
+        )
+        requested = max(1, cpu_avail) if num_workers is None else int(num_workers)
+        self.num_workers = min(self.num_envs, requested)
 
         self._workers: list[_WorkerState] = []
         self._executor: ThreadPoolExecutor | None = None
         self._mp_conns: list[Any] = []
         self._mp_procs: list[Any] = []
         self._mp_slices: list[slice] = []
+        worker_args = (tuple(payloads_kg), self.max_episode_steps, self.randomize)
 
-        if self._use_mp:
-            ctx_mp = mp.get_context("spawn")
-            chunks = np.array_split(np.arange(self.num_envs), self.num_workers)
-            self._mp_slices = [slice(int(c[0]), int(c[-1]) + 1) for c in chunks if len(c)]
-            for sl in self._mp_slices:
-                parent_conn, child_conn = ctx_mp.Pipe()
-                proc = ctx_mp.Process(
-                    target=_mp_worker_loop,
-                    args=(
-                        child_conn,
-                        tuple(float(d) for d in payloads_kg),
-                        cmd_list,
-                        cmd_probs,
-                        self.max_episode_steps,
-                        self.randomize,
-                        list(child_seqs[sl]),
-                    ),
-                    daemon=True,
-                )
-                proc.start()
-                child_conn.close()
-                self._mp_conns.append(parent_conn)
-                self._mp_procs.append(proc)
-        else:
-            contexts = {float(delta): _build_base_context(float(delta)) for delta in payloads_kg}
-            self._workers = [
-                _WorkerState(
-                    contexts=contexts,
-                    commands=cmd_list,
-                    cmd_probs=cmd_probs,
-                    max_episode_steps=self.max_episode_steps,
-                    randomize=self.randomize,
-                    seed_seq=seq,
-                )
-                for seq in child_seqs
-            ]
+        if not self._use_mp:
+            self._workers = _make_workers(*worker_args, child_seqs)
             self._executor = ThreadPoolExecutor(max_workers=self.num_workers)
+            return
+
+        ctx_mp = mp.get_context("spawn")
+        chunks = np.array_split(np.arange(self.num_envs), self.num_workers)
+        self._mp_slices = [slice(int(c[0]), int(c[-1]) + 1) for c in chunks if len(c)]
+        for sl in self._mp_slices:
+            parent_conn, child_conn = ctx_mp.Pipe()
+            proc = ctx_mp.Process(
+                target=_mp_worker_loop,
+                args=(child_conn, *worker_args, list(child_seqs[sl])),
+                daemon=True,
+            )
+            proc.start()
+            child_conn.close()
+            self._mp_conns.append(parent_conn)
+            self._mp_procs.append(proc)
 
     def _require_open(self) -> None:
-        if self._closed or (not self._use_mp and self._executor is None):
+        if self._closed:
             raise RuntimeError("VecDuckEnv has been closed")
+
+    def _dispatch(self, op: str, payloads: Any) -> list[Any]:
+        """Apply op to every env with its payload; results come back in env order."""
+        if not self._use_mp:
+            assert self._executor is not None
+            return list(
+                self._executor.map(lambda w, arg: _apply(w, op, arg), self._workers, payloads)
+            )
+        for conn, sl in zip(self._mp_conns, self._mp_slices, strict=True):
+            conn.send((op, payloads[sl]))
+        return [result for conn in self._mp_conns for result in conn.recv()]
 
     def reset(self, *, seed: int | None = None) -> np.ndarray:
         """Reset all environments and return float32 observations of shape (num_envs, 41)."""
         self._require_open()
-        child_seqs = (
-            np.random.SeedSequence(int(seed)).spawn(self.num_envs) if seed is not None else None
+        seqs = (
+            [None] * self.num_envs
+            if seed is None
+            else np.random.SeedSequence(int(seed)).spawn(self.num_envs)
         )
-        if self._use_mp:
-            for conn, sl in zip(self._mp_conns, self._mp_slices, strict=True):
-                payload = list(child_seqs[sl]) if child_seqs is not None else None
-                conn.send(("reset", payload))
-            obs_list: list[np.ndarray] = []
-            for conn in self._mp_conns:
-                obs_list.extend(conn.recv())
-        else:
-            if child_seqs is not None:
-                for w, seq in zip(self._workers, child_seqs, strict=True):
-                    w.rng = np.random.default_rng(seq)
-            assert self._executor is not None
-            obs_list = list(self._executor.map(lambda w: w.reset_episode(), self._workers))
-        return np.stack(obs_list, axis=0).astype(np.float32)
+        return np.stack(self._dispatch("reset", seqs)).astype(np.float32)
 
     def step(
         self, actions: np.ndarray
@@ -553,52 +470,38 @@ class VecDuckEnv:
                 f"got {act_arr.shape}"
             )
 
-        if self._use_mp:
-            for conn, sl in zip(self._mp_conns, self._mp_slices, strict=True):
-                conn.send(("step", act_arr[sl]))
-            results: list[tuple[np.ndarray, float, bool, bool, dict[str, Any]]] = []
-            for conn in self._mp_conns:
-                results.extend(conn.recv())
-        else:
-            assert self._executor is not None
-            results = list(
-                self._executor.map(
-                    lambda pair: pair[0].step_episode(pair[1]),
-                    zip(self._workers, act_arr, strict=True),
-                )
-            )
-        obs = np.stack([r[0] for r in results], axis=0).astype(np.float32)
-        rewards = np.array([r[1] for r in results], dtype=np.float32)
-        terminated = np.array([r[2] for r in results], dtype=bool)
-        truncated = np.array([r[3] for r in results], dtype=bool)
-        final_obs = np.stack([r[4]["final_obs"] for r in results], axis=0).astype(np.float32)
-
+        obs, rewards, terminated, truncated, infos = zip(
+            *self._dispatch("step", act_arr), strict=True
+        )
         info: dict[str, Any] = {
-            "final_obs": final_obs,
-            "episodes": [ep for r in results for ep in r[4]["episodes"]],
+            "final_obs": np.stack([i["final_obs"] for i in infos]).astype(np.float32),
+            "episodes": [ep for i in infos for ep in i["episodes"]],
         }
-        return obs, rewards, terminated, truncated, info
+        return (
+            np.stack(obs).astype(np.float32),
+            np.array(rewards, dtype=np.float32),
+            np.array(terminated, dtype=bool),
+            np.array(truncated, dtype=bool),
+            info,
+        )
 
     def close(self) -> None:
         """Shut down the worker pool cleanly."""
         if self._closed:
             return
         self._closed = True
-        if self._use_mp:
-            for conn in self._mp_conns:
-                try:
-                    conn.send(("close", None))
-                except (BrokenPipeError, EOFError, OSError):
-                    pass
-                conn.close()
-            for proc in self._mp_procs:
-                proc.join(timeout=5.0)
-                if proc.is_alive():
-                    proc.terminate()
-                    proc.join(timeout=2.0)
-            self._mp_conns.clear()
-            self._mp_procs.clear()
-        elif self._executor is not None:
+        for conn in self._mp_conns:
+            with contextlib.suppress(EOFError, OSError):
+                conn.send(("close", None))
+            conn.close()
+        for proc in self._mp_procs:
+            proc.join(timeout=5.0)
+            if proc.is_alive():
+                proc.terminate()
+                proc.join(timeout=2.0)
+        self._mp_conns.clear()
+        self._mp_procs.clear()
+        if self._executor is not None:
             self._executor.shutdown(wait=True)
             self._executor = None
 

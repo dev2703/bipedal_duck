@@ -10,9 +10,19 @@ import numpy as np
 import pytest
 
 from rl.eval_sim2sim import MIN_WALK_DIST_M, ScenarioResult, eval_scenario, run_suite
-from rl.policy import NumpyPolicy, load_policy
-from rl.spec import ACTION_DIM, COMMANDS, OBS_DIM
+from rl.policy import NumpyPolicy, load_manifest, load_policy
+from rl.spec import (
+    ACTION_DIM,
+    ACTION_SCALE,
+    COMMANDS,
+    CTRL_HZ,
+    GAIT_PERIOD_S,
+    LEG_JOINTS,
+    OBS_DIM,
+    GaitTable,
+)
 from scripts.rl_lab import run_lab
+from sim.hal import CROUCH_POSE, JOINTS
 from sim.rollout import MAX_PEAK_PCT, MAX_RMS_PCT
 
 REPO_ROOT = Path(__file__).resolve().parents[1]
@@ -46,7 +56,7 @@ def _f32(spec: tuple[list[Layer], np.ndarray, np.ndarray, float]):
     return layers, mean.astype(np.float32), std.astype(np.float32), clip
 
 
-def _write_json(path: Path, spec) -> Path:
+def _write_json(path: Path, spec, **extra) -> Path:
     layers, mean, std, clip = _f32(spec)
     payload = {
         "obs_dim": OBS_DIM,
@@ -57,6 +67,7 @@ def _write_json(path: Path, spec) -> Path:
         "layers": [
             {"weight": w.tolist(), "bias": b.tolist(), "activation": a} for w, b, a in layers
         ],
+        **extra,
     }
     path.write_text(json.dumps(payload))
     return path
@@ -267,6 +278,123 @@ def test_onnx_numpy_parity(onnx_dir: Path, json_dir: Path, name: str) -> None:
         np.testing.assert_array_equal(array_policy.act(obs), a_np)
         diffs.append(np.max(np.abs(a_onnx - a_np)))
     assert max(diffs) < DEFAULT_PARITY_TOL
+
+
+# --- Self-describing deployment manifest ---
+
+_GAIT = GaitTable(0.4, np.random.default_rng(4).uniform(-0.4, 0.4, (6, len(JOINTS))))
+
+
+def test_numpy_policy_manifest_from_json_and_arrays(json_dir: Path, tmp_path: Path) -> None:
+    assert NumpyPolicy(json_dir / "zero.json").manifest is None  # legacy file: no "manifest"
+    manifest = {"joint_order": list(JOINTS), "walk_gait": _GAIT.to_dict()}
+    path = _write_json(tmp_path / "m.json", _zero_spec(), manifest=manifest)
+    assert NumpyPolicy(path).manifest == manifest
+    src = {"ctrl_hz": CTRL_HZ}
+    policy = NumpyPolicy.from_arrays(*_zero_spec(), manifest=src)
+    src["ctrl_hz"] = 0  # the policy keeps its own copy
+    assert policy.manifest == {"ctrl_hz": CTRL_HZ}
+    assert NumpyPolicy.from_arrays(*_zero_spec()).manifest is None
+
+
+@pytest.mark.parametrize("bad", [[1, 2], "walk", 3.0])
+def test_manifest_must_be_an_object(tmp_path: Path, bad) -> None:
+    with pytest.raises(ValueError, match="manifest"):
+        NumpyPolicy.from_arrays(*_zero_spec(), manifest=bad)
+    path = _write_json(tmp_path / "bad.json", _zero_spec(), manifest=bad)
+    with pytest.raises(ValueError, match="manifest"):
+        NumpyPolicy(path)
+    with pytest.raises(ValueError, match="manifest"):
+        load_manifest(path)
+
+
+def test_load_manifest_json_and_onnx_sibling_rules(json_dir: Path, tmp_path: Path) -> None:
+    manifest = {"ctrl_hz": CTRL_HZ}
+    assert load_manifest(json_dir / "zero.json") is None  # legacy, backward compatible
+    assert load_manifest(tmp_path / "missing.json") is None
+    assert load_manifest(_write_json(tmp_path / "w.json", _zero_spec(), manifest=manifest)) == (
+        manifest
+    )
+
+    # policy.onnx: prefer policy.json, fall back to the canonical policy_weights.json.
+    d = tmp_path / "canonical"
+    d.mkdir()
+    (d / "policy.onnx").write_bytes(b"")
+    assert load_manifest(d / "policy.onnx") is None  # no sibling JSON
+    _write_json(d / "policy_weights.json", _zero_spec())  # legacy export without "manifest"
+    assert load_manifest(d / "policy.onnx") is None
+    assert load_manifest(d / "policy_weights.json") is None
+    _write_json(d / "policy_weights.json", _zero_spec(), manifest=manifest)
+    assert load_manifest(d / "policy.onnx") == manifest
+    _write_json(d / "policy.json", _zero_spec(), manifest={"ctrl_hz": 1})
+    assert load_manifest(d / "policy.onnx") == {"ctrl_hz": 1}
+
+    # Any other .onnx name maps to its same-stem .json only.
+    (tmp_path / "p.onnx").write_bytes(b"")
+    assert load_manifest(tmp_path / "p.onnx") is None  # w.json / policy_weights.json ignored
+    _write_json(tmp_path / "p.json", _zero_spec(), manifest=manifest)
+    assert load_manifest(tmp_path / "p.onnx") == manifest
+
+    (tmp_path / "p.pt").write_bytes(b"")
+    assert load_manifest(tmp_path / "p.pt") is None
+
+
+@pytest.fixture
+def export_mod():
+    pytest.importorskip("onnx")
+    pytest.importorskip("onnxruntime")
+    import rl.export_onnx as export_mod
+
+    return export_mod
+
+
+def test_default_manifest_matches_frozen_contract(export_mod) -> None:
+    m = export_mod.default_manifest()
+    assert m == {
+        "joint_order": list(JOINTS),
+        "leg_joints": list(LEG_JOINTS),
+        "crouch_pose": dict(CROUCH_POSE),
+        "action_scale": ACTION_SCALE,
+        "gait_period_s": GAIT_PERIOD_S,
+        "ctrl_hz": CTRL_HZ,
+        "obs_dim": OBS_DIM,
+        "action_dim": ACTION_DIM,
+    }
+    assert json.loads(json.dumps(m)) == m
+    with_gait = export_mod.default_manifest(walk_gait=_GAIT)
+    assert with_gait == {**m, "walk_gait": _GAIT.to_dict()}
+    m["crouch_pose"]["left_knee"] = 0.0  # fresh copies: the frozen constants stay untouched
+    assert CROUCH_POSE["left_knee"] == 0.70
+
+
+@pytest.mark.parametrize("with_gait", [False, True], ids=["default", "walk_gait"])
+def test_export_policy_embeds_manifest(export_mod, tmp_path: Path, with_gait: bool) -> None:
+    gait = _GAIT if with_gait else None
+    onnx_p, json_p = tmp_path / "policy.onnx", tmp_path / "policy_weights.json"
+    manifest = export_mod.default_manifest(walk_gait=gait) if with_gait else None
+    export_mod.export_policy(*_f32(_random_spec())[:3], onnx_p, json_p, manifest=manifest)
+
+    expected = export_mod.default_manifest(walk_gait=gait)
+    assert json.loads(json_p.read_text())["manifest"] == expected
+    assert NumpyPolicy(json_p).manifest == expected
+    assert load_policy(onnx_p).manifest == expected
+    assert load_manifest(onnx_p) == load_manifest(json_p) == expected
+    if with_gait:
+        back = GaitTable.from_dict(load_manifest(onnx_p)["walk_gait"])
+        np.testing.assert_array_equal(back.qpos, _GAIT.qpos)
+        for t in (0.0, 0.123, _GAIT.period, 3.7 * _GAIT.period):
+            assert back.targets(t) == _GAIT.targets(t)
+    else:
+        assert "walk_gait" not in expected
+
+
+def test_export_policy_bad_manifest_leaves_no_partial_files(export_mod, tmp_path: Path) -> None:
+    onnx_p, json_p = tmp_path / "bad.onnx", tmp_path / "bad.json"
+    with pytest.raises(TypeError):
+        export_mod.export_policy(
+            *_f32(_random_spec())[:3], onnx_p, json_p, manifest={"bad": object()}
+        )
+    assert not onnx_p.exists() and not json_p.exists()
 
 
 # --- eval_sim2sim negative control: zero residual == open-loop reference replay ---

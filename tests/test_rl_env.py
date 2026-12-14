@@ -2,7 +2,9 @@
 
 import json
 import math
+import subprocess
 import sys
+from pathlib import Path
 
 import mujoco
 import numpy as np
@@ -19,6 +21,7 @@ from rl.spec import (
     LEG_IDX,
     LEG_JOINTS,
     OBS_DIM,
+    GaitTable,
     apply_residual,
     base_targets,
     build_obs,
@@ -27,14 +30,15 @@ from rl.spec import (
     ref_targets,
 )
 from rl.train_modal import ARTIFACTS_DIR, _compute_gae, _parse_args
-from sim.duck import CROUCH_POSE, RAMP_S, build_model
-from sim.hal import ANTENNA_JOINTS, HEAD_JOINTS, JOINTS, SimHAL
+from sim.duck import build_model
+from sim.hal import ANTENNA_JOINTS, CROUCH_POSE, HEAD_JOINTS, JOINTS, RAMP_S, SimHAL
 from sim.lqr import settle
 
 # 41-dim obs layout: proj_g | gyro | leg_q - crouch | leg_qd | prev_a | phase(sin, cos) | cmd.
 Q, QD, PREV, PHASE, CMD = slice(6, 16), slice(16, 26), slice(26, 36), slice(36, 38), slice(38, 41)
 FAST = {"payloads_kg": (0.0,)}
 EP_KEYS = set("return length peak_pct rms_pct dist_x fell self_col cmd_vx".split())
+REPO_ROOT = Path(__file__).resolve().parents[1]
 
 
 @pytest.fixture(scope="module")
@@ -184,6 +188,163 @@ def test_apply_residual_rejects_missing_and_non_finite() -> None:
     for bad in (np.full(ACTION_DIM, np.nan), np.zeros(ACTION_DIM + 1), np.zeros((1, ACTION_DIM))):
         with pytest.raises(ValueError):
             apply_residual(base, bad)
+
+
+# --- rl.spec.GaitTable (pure-NumPy deployable gait sidecar) ---------------------------------
+
+
+@pytest.fixture(scope="module")
+def ref_gait(model: mujoco.MjModel):
+    return make_reference_gaits(model)["walk"]
+
+
+def _table(n: int = 7, period: float = 0.4) -> GaitTable:
+    return GaitTable(period, np.random.default_rng(2).uniform(-0.5, 0.5, (n, len(JOINTS))))
+
+
+def _assert_targets_close(a: dict[str, float], b: dict[str, float], tol: float = 1e-12) -> None:
+    assert list(a) == list(b) == list(JOINTS)
+    assert max(abs(a[j] - b[j]) for j in JOINTS) < tol
+
+
+def test_gait_table_from_reference_matches_reference_gait(ref_gait) -> None:
+    table = GaitTable.from_reference(ref_gait)
+    period = ref_gait.spec.period
+    assert table.period == period == GAIT_PERIOD_S
+    np.testing.assert_array_equal(table.qpos, ref_gait.qpos)
+    for t in (0.0, 0.123, period, 3.7 * period, 0.5 * period, period - 1e-9, 17.0):
+        _assert_targets_close(table.targets(t), ref_gait.targets(t))
+
+
+def test_gait_table_interpolates_and_wraps() -> None:
+    table = _table(n=4, period=0.4)
+    q = table.qpos
+    _assert_targets_close(table.targets(0.0), dict(zip(JOINTS, q[0], strict=True)))
+    _assert_targets_close(table.targets(0.1), dict(zip(JOINTS, q[1], strict=True)))
+    mid = 0.5 * (q[3] + q[0])  # last sample blends back into the first (periodic wrap)
+    _assert_targets_close(table.targets(0.35), dict(zip(JOINTS, mid, strict=True)))
+    for t in (0.05, 0.27):
+        _assert_targets_close(table.targets(t + 0.4), table.targets(t), tol=1e-9)
+        _assert_targets_close(table.targets(t + 4.0), table.targets(t), tol=1e-9)
+
+
+def test_gait_table_dict_round_trip_is_exact_and_read_only() -> None:
+    table = _table()
+    data = json.loads(json.dumps(table.to_dict()))
+    assert set(data) == {"period", "qpos"}
+    back = GaitTable.from_dict(data)
+    assert back.period == table.period
+    assert back.qpos.dtype == np.float64 and not back.qpos.flags.writeable
+    np.testing.assert_array_equal(back.qpos, table.qpos)
+    for t in (0.0, 0.123, table.period, 3.7 * table.period):
+        assert back.targets(t) == table.targets(t)
+    with pytest.raises(ValueError):
+        back.qpos[0, 0] = 1.0
+
+
+def test_gait_table_copies_and_freezes_input() -> None:
+    src = np.zeros((3, len(JOINTS)), dtype=np.float32)
+    table = GaitTable(1, src)
+    src[0, 0] = 9.0
+    assert isinstance(table.period, float) and table.period == 1.0
+    assert table.qpos.dtype == np.float64 and not table.qpos.flags.writeable
+    assert table.qpos[0, 0] == 0.0
+
+
+def test_ref_and_base_targets_accept_gait_table(ref_gait) -> None:
+    walk = COMMANDS["walk"]
+    tables, refs = {"walk": GaitTable.from_reference(ref_gait)}, {"walk": ref_gait}
+    crouch = {j: CROUCH_POSE.get(j, 0.0) for j in JOINTS}
+    assert base_targets(0.0, walk, tables) == pytest.approx(crouch, abs=1e-12)
+    for t in (0.0, 0.123, 0.5 * RAMP_S, RAMP_S, 1.7):
+        _assert_targets_close(ref_targets(t, walk, tables), ref_targets(t, walk, refs))
+        _assert_targets_close(base_targets(t, walk, tables), base_targets(t, walk, refs))
+    assert ref_targets(1.0, COMMANDS["stand"], tables) == crouch
+
+
+_N = len(JOINTS)
+_OK_Q = np.zeros((3, _N))
+
+
+@pytest.mark.parametrize(
+    ("period", "qpos"),
+    [
+        pytest.param(0.0, _OK_Q, id="period_zero"),
+        pytest.param(-0.5, _OK_Q, id="period_neg"),
+        pytest.param(True, _OK_Q, id="period_bool"),
+        pytest.param(math.nan, _OK_Q, id="period_nan"),
+        pytest.param(math.inf, _OK_Q, id="period_inf"),
+        pytest.param("0.5", _OK_Q, id="period_str"),
+        pytest.param(0.5, np.zeros((0, _N)), id="qpos_empty"),
+        pytest.param(0.5, [], id="qpos_empty_list"),
+        pytest.param(0.5, np.zeros((3, _N - 1)), id="qpos_width"),
+        pytest.param(0.5, np.zeros(_N), id="qpos_1d"),
+        pytest.param(0.5, np.zeros((2, 3, _N)), id="qpos_3d"),
+        pytest.param(0.5, np.zeros((3, _N), dtype=bool), id="qpos_bool"),
+        pytest.param(0.5, [[0.0] * (_N - 1) + [True]], id="qpos_mixed_bool"),
+        pytest.param(0.5, np.full((3, _N), "x"), id="qpos_str"),
+        pytest.param(0.5, np.zeros((3, _N), dtype=object), id="qpos_object"),
+        pytest.param(0.5, np.where(np.eye(3, _N), np.nan, 0.0), id="qpos_nan"),
+        pytest.param(0.5, np.where(np.eye(3, _N), np.inf, 0.0), id="qpos_inf"),
+    ],
+)
+def test_gait_table_rejects_invalid(period, qpos) -> None:
+    with pytest.raises(ValueError):
+        GaitTable(period, qpos)
+
+
+@pytest.mark.parametrize("t", [math.nan, math.inf, -math.inf, True, "0.1", None])
+def test_gait_table_targets_rejects_invalid_t(t) -> None:
+    with pytest.raises(ValueError):
+        _table().targets(t)
+
+
+@pytest.mark.parametrize(
+    "data",
+    [{"period": 0.5}, {"qpos": _OK_Q.tolist()}, {}, [0.5, _OK_Q.tolist()], None],
+    ids=["no_qpos", "no_period", "empty", "list", "none"],
+)
+def test_gait_table_from_dict_rejects_missing_keys(data) -> None:
+    with pytest.raises(ValueError, match="period"):
+        GaitTable.from_dict(data)
+
+
+_MUJOCO_FREE = """
+import sys
+sys.modules["mujoco"] = None  # any `import mujoco` now raises ImportError
+import numpy as np
+import rl.policy, rl.spec{extra}
+from rl.spec import COMMANDS, JOINTS, LEG_JOINTS, GaitTable, apply_residual, base_targets
+q = np.random.default_rng(0).uniform(-0.3, 0.3, (8, len(JOINTS)))
+table = GaitTable(0.5, q)
+assert table.targets(0.0) == dict(zip(JOINTS, q[0].tolist(), strict=True))
+base = base_targets(0.25, COMMANDS["walk"], {{"walk": table}})
+out = apply_residual(base, np.full(len(LEG_JOINTS), 2.0))
+assert all(out[j] == base[j] + 0.25 for j in LEG_JOINTS)
+assert "sim.gait" not in sys.modules and sys.modules["mujoco"] is None
+print("MUJOCO_FREE_OK")
+"""
+
+
+def _run_mujoco_free(extra: str = "") -> None:
+    proc = subprocess.run(
+        [sys.executable, "-c", _MUJOCO_FREE.format(extra=extra)],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stderr
+    assert proc.stdout.strip() == "MUJOCO_FREE_OK", proc.stdout + proc.stderr
+
+
+def test_spec_and_policy_import_and_run_without_mujoco() -> None:
+    _run_mujoco_free()
+
+
+def test_export_onnx_imports_without_mujoco() -> None:
+    pytest.importorskip("onnx")
+    _run_mujoco_free(", rl.export_onnx")
 
 
 # --- rl.env.VecDuckEnv -------------------------------------------------------------------------

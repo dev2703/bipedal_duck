@@ -10,6 +10,7 @@ import os
 import random
 import tempfile
 import time
+from itertools import pairwise
 from pathlib import Path
 from typing import Any, NamedTuple
 
@@ -45,9 +46,7 @@ if modal is not None:
         .workdir("/root")
         .env({"PYTHONPATH": "/root", "OMP_NUM_THREADS": "1", "MKL_NUM_THREADS": "1"})
         .add_local_dir("sim", remote_path="/root/sim", ignore=["__pycache__", "*.pyc"])
-        .add_local_dir(
-            "rl", remote_path="/root/rl", ignore=["__pycache__", "*.pyc", "artifacts"]
-        )
+        .add_local_dir("rl", remote_path="/root/rl", ignore=["__pycache__", "*.pyc", "artifacts"])
         .add_local_dir(
             "third_party/open_duck_mini_v2",
             remote_path="/root/third_party/open_duck_mini_v2",
@@ -72,21 +71,16 @@ class _RunningMeanStd:
 
     def update(self, batch: Any) -> None:
         x = np.asarray(batch, dtype=np.float64)
-        batch_count = x.shape[0]
-        if batch_count == 0:
+        n = x.shape[0]
+        if n == 0:
             return
-        batch_mean = np.mean(x, axis=0)
-        batch_var = np.var(x, axis=0)
-        delta = batch_mean - self.mean
-        tot_count = self.count + batch_count
-
-        new_mean = self.mean + delta * (batch_count / tot_count)
-        m_a = self.var * self.count
-        m_b = batch_var * batch_count
-        m2 = m_a + m_b + (delta * delta) * (self.count * batch_count / tot_count)
-        self.mean = new_mean
-        self.var = m2 / tot_count
-        self.count = tot_count
+        delta = np.mean(x, axis=0) - self.mean
+        total = self.count + n
+        m2 = self.var * self.count + np.var(x, axis=0) * n
+        m2 = m2 + (delta * delta) * (self.count * n / total)
+        self.mean = self.mean + delta * (n / total)
+        self.var = m2 / total
+        self.count = total
 
     def stats(self) -> tuple[Any, Any]:
         std = np.sqrt(np.maximum(self.var, 1e-6)).astype(np.float32)
@@ -94,9 +88,8 @@ class _RunningMeanStd:
 
     def normalize(self, obs: Any, clip: float) -> Any:
         mean, std = self.stats()
-        return np.clip((np.asarray(obs, dtype=np.float32) - mean) / std, -clip, clip).astype(
-            np.float32
-        )
+        z = (np.asarray(obs, dtype=np.float32) - mean) / std
+        return np.clip(z, -clip, clip).astype(np.float32)
 
 
 class _BestSnapshot(NamedTuple):
@@ -141,35 +134,30 @@ def _compute_gae(
     return advantages
 
 
+def _mlp(dims: tuple[int, ...], out_gain: float) -> list[Any]:
+    """Orthogonal-init Linear layers with Tanh between, as a flat list (stable state_dict keys)."""
+    import torch.nn as nn
+
+    layers: list[Any] = []
+    for i, (n_in, n_out) in enumerate(pairwise(dims)):
+        linear = nn.Linear(n_in, n_out)
+        gain = out_gain if i == len(dims) - 2 else math.sqrt(2.0)
+        nn.init.orthogonal_(linear.weight, gain=gain)
+        nn.init.constant_(linear.bias, 0.0)
+        layers += [linear, nn.Tanh()]
+    return layers[:-1]
+
+
 def _build_actor_critic(obs_dim: int, action_dim: int) -> Any:
     """Construct [128, 128] tanh actor-critic with orthogonal initialization."""
     import torch
     import torch.nn as nn
 
-    def _init_linear(layer: nn.Linear, gain: float) -> nn.Linear:
-        nn.init.orthogonal_(layer.weight, gain=gain)
-        nn.init.constant_(layer.bias, 0.0)
-        return layer
-
     class ActorCritic(nn.Module):
         def __init__(self) -> None:
             super().__init__()
-            hidden_gain = math.sqrt(2.0)
-            self.actor = nn.Sequential(
-                _init_linear(nn.Linear(obs_dim, 128), hidden_gain),
-                nn.Tanh(),
-                _init_linear(nn.Linear(128, 128), hidden_gain),
-                nn.Tanh(),
-                _init_linear(nn.Linear(128, action_dim), 0.01),
-                nn.Tanh(),
-            )
-            self.critic = nn.Sequential(
-                _init_linear(nn.Linear(obs_dim, 128), hidden_gain),
-                nn.Tanh(),
-                _init_linear(nn.Linear(128, 128), hidden_gain),
-                nn.Tanh(),
-                _init_linear(nn.Linear(128, 1), 1.0),
-            )
+            self.actor = nn.Sequential(*_mlp((obs_dim, 128, 128, action_dim), 0.01), nn.Tanh())
+            self.critic = nn.Sequential(*_mlp((obs_dim, 128, 128, 1), 1.0))
             self.log_std = nn.Parameter(torch.full((action_dim,), -1.6))
 
         def value(self, obs: torch.Tensor) -> torch.Tensor:
@@ -186,8 +174,7 @@ def _build_actor_critic(obs_dim: int, action_dim: int) -> Any:
             if action is None:
                 action = dist.sample()
             log_prob = dist.log_prob(action).sum(dim=-1)
-            entropy = dist.entropy().sum(dim=-1)
-            return action, log_prob, entropy, self.value(obs)
+            return action, log_prob, dist.entropy().sum(dim=-1), self.value(obs)
 
     return ActorCritic()
 
@@ -223,24 +210,22 @@ def _eval_snapshot(layers: Any, obs_rms: _RunningMeanStd) -> Any:
         + (10.0 if r.fell or r.self_col else 0.0)
         for r in gated
     )
-    walk_dx = [r.dist_x_m for r in gated if r.name.startswith("walk")]
+    walks = [r for r in gated if r.name.startswith("walk")]
     n_walk_upright_walking = sum(
-        (not r.fell)
-        and (not r.self_col)
-        and (r.upright_s >= MIN_UPRIGHT_S)
-        and (r.dist_x_m >= MIN_WALK_DIST_M)
-        for r in gated
-        if r.name.startswith("walk")
+        not r.fell
+        and not r.self_col
+        and r.upright_s >= MIN_UPRIGHT_S
+        and r.dist_x_m >= MIN_WALK_DIST_M
+        for r in walks
     )
-    score = (sum(r.passed for r in gated), n_walk_upright_walking, -margin, min(walk_dx))
+    min_walk_dx = min(r.dist_x_m for r in walks)
+    score = (sum(r.passed for r in gated), n_walk_upright_walking, -margin, min_walk_dx)
     by_name = {r.name: r for r in gated}
     stand, walk, push = (by_name[n] for n in (SCENARIO_STAND, SCENARIO_WALK, SCENARIO_PUSH))
-    line = (
-        f"passed={score[0]}/{len(gated)} stand_rms={stand.rms_pct:.1f} "
-        f"walk_dx={walk.dist_x_m:+.3f} walk_up={walk.upright_s:.1f} walk_peak={walk.peak_pct:.1f} "
-        f"walk_rms={walk.rms_pct:.1f} walk_col={walk.self_col} walk_fell={walk.fell} "
-        f"push_dx={push.dist_x_m:+.3f} push_up={push.upright_s:.1f} push_peak={push.peak_pct:.1f} "
-        f"push_rms={push.rms_pct:.1f} push_col={push.self_col} push_fell={push.fell}"
+    line = f"passed={score[0]}/{len(gated)} stand_rms={stand.rms_pct:.1f} " + " ".join(
+        f"{tag}_dx={r.dist_x_m:+.3f} {tag}_up={r.upright_s:.1f} {tag}_peak={r.peak_pct:.1f} "
+        f"{tag}_rms={r.rms_pct:.1f} {tag}_col={r.self_col} {tag}_fell={r.fell}"
+        for tag, r in (("walk", walk), ("push", push))
     )
     ready = (
         score[0] == len(gated)
@@ -268,36 +253,37 @@ def train_ppo(
 
     from rl.env import VecDuckEnv
     from rl.export_onnx import export_policy, extract_mlp_layers
-    from rl.spec import ACTION_DIM, DEFAULT_OBS_CLIP, OBS_DIM
+    from rl.spec import (
+        ACTION_DIM,
+        DEFAULT_OBS_CLIP,
+        OBS_DIM,
+        GaitTable,
+        make_reference_gaits,
+    )
+    from sim.duck import build_model
 
-    if max_steps < 1:
-        raise ValueError(f"max_steps must be >= 1, got {max_steps}")
-    if deadline_s <= 0.0:
-        raise ValueError(f"deadline_s must be > 0, got {deadline_s}")
-    if num_envs < 1:
-        raise ValueError(f"num_envs must be >= 1, got {num_envs}")
-    if rollout_steps < 1:
-        raise ValueError(f"rollout_steps must be >= 1, got {rollout_steps}")
     if eval_every_updates is None:
         eval_every_updates = 5 if resume_ckpt is not None else 30
-    if eval_every_updates < 0:
-        raise ValueError(f"eval_every_updates must be >= 0, got {eval_every_updates}")
+    for name, value, bad, rule in (
+        ("max_steps", max_steps, max_steps < 1, ">= 1"),
+        ("deadline_s", deadline_s, deadline_s <= 0.0, "> 0"),
+        ("num_envs", num_envs, num_envs < 1, ">= 1"),
+        ("rollout_steps", rollout_steps, rollout_steps < 1, ">= 1"),
+        ("eval_every_updates", eval_every_updates, eval_every_updates < 0, ">= 0"),
+    ):
+        if bad:
+            raise ValueError(f"{name} must be {rule}, got {value}")
 
     random.seed(seed)
     np.random.seed(seed)
     torch.manual_seed(seed)
     torch.set_num_threads(1)
 
-    gamma = 0.99
-    gae_lambda = 0.95
-    clip_coef = 0.2
-    ent_coef = 0.001
-    vf_coef = 0.5
-    max_grad_norm = 0.5
-    lr_start = 3e-4
-    lr_end = 8e-5
-    ppo_epochs = 4
-    target_kl = 0.03
+    gamma, gae_lambda, clip_coef = 0.99, 0.95, 0.2
+    ent_coef, vf_coef, max_grad_norm = 0.001, 0.5, 0.5
+    lr_start, lr_end = 3e-4, 8e-5
+    ppo_epochs, target_kl = 4, 0.03
+    kl_stop = 1.5 * target_kl
 
     batch_size = num_envs * rollout_steps
     minibatch_size = min(512, max(64, batch_size // 4))
@@ -317,8 +303,7 @@ def train_ppo(
         obs_rms.count = float(ckpt.get("obs_count", 1_000_000.0))
         optimizer_state = ckpt.get("optimizer_state_dict")
         ent_coef = 0.0
-        lr_start = 4e-5
-        lr_end = 1e-5
+        lr_start, lr_end = 4e-5, 1e-5
     log_std_init = agent.log_std[0].item()
     optimizer = torch.optim.Adam(agent.parameters(), lr=lr_start, eps=1e-5)
     if optimizer_state is not None:
@@ -327,8 +312,7 @@ def train_ppo(
             pg["lr"] = lr_start
 
     t_start = time.monotonic()
-    total_steps = 0
-    update_idx = 0
+    total_steps = update_idx = 0
     log_entries: list[dict[str, Any]] = []
     recent_episodes: list[dict[str, Any]] = []
     eval_log: list[dict[str, Any]] = []
@@ -346,8 +330,13 @@ def train_ppo(
             best = _BestSnapshot(score, state, copy.deepcopy(obs_rms), upd)
         return ready
 
+    def value_of(raw: np.ndarray) -> np.ndarray:
+        """Critic values of raw observations under the current normalizer."""
+        with torch.no_grad():
+            return agent.value(torch.from_numpy(obs_rms.normalize(raw, DEFAULT_OBS_CLIP))).numpy()
+
     with VecDuckEnv(
-        num_envs=num_envs,
+        num_envs,
         seed=seed,
         max_episode_steps=500,
         randomize=True,
@@ -369,59 +358,42 @@ def train_ppo(
                 break
 
             frac = min(1.0, max(total_steps / max_steps, elapsed / deadline_s))
-            lr_now = lr_start + (lr_end - lr_start) * frac
             for pg in optimizer.param_groups:
-                pg["lr"] = lr_now
+                pg["lr"] = lr_start + (lr_end - lr_start) * frac
 
-            buf_obs = np.zeros((rollout_steps, num_envs, OBS_DIM), dtype=np.float32)
-            buf_actions = np.zeros((rollout_steps, num_envs, ACTION_DIM), dtype=np.float32)
-            buf_log_probs = np.zeros((rollout_steps, num_envs), dtype=np.float32)
-            buf_rewards = np.zeros((rollout_steps, num_envs), dtype=np.float32)
-            buf_terminated = np.zeros((rollout_steps, num_envs), dtype=np.float32)
-            buf_truncated = np.zeros((rollout_steps, num_envs), dtype=bool)
-            buf_values = np.zeros((rollout_steps, num_envs), dtype=np.float32)
+            shape = (rollout_steps, num_envs)
+            buf_obs = np.zeros((*shape, OBS_DIM), dtype=np.float32)
+            buf_actions = np.zeros((*shape, ACTION_DIM), dtype=np.float32)
+            buf_log_probs, buf_rewards, buf_terminated, buf_values = (
+                np.zeros(shape, dtype=np.float32) for _ in range(4)
+            )
+            buf_truncated = np.zeros(shape, dtype=bool)
             trunc_records: list[tuple[int, int, np.ndarray]] = []
 
             for step_t in range(rollout_steps):
                 obs_rms.update(raw_obs)
                 norm_obs = obs_rms.normalize(raw_obs, DEFAULT_OBS_CLIP)
-                buf_obs[step_t] = norm_obs
-
                 with torch.no_grad():
-                    obs_t = torch.from_numpy(norm_obs)
-                    act_t, logp_t, _ent_t, val_t = agent.act_and_eval(obs_t)
-                actions_np = act_t.cpu().numpy()
-                buf_actions[step_t] = actions_np
-                buf_log_probs[step_t] = logp_t.cpu().numpy()
-                buf_values[step_t] = val_t.cpu().numpy()
+                    act_t, logp_t, _, val_t = agent.act_and_eval(torch.from_numpy(norm_obs))
+                actions_np = act_t.numpy()
+                buf_obs[step_t], buf_actions[step_t] = norm_obs, actions_np
+                buf_log_probs[step_t], buf_values[step_t] = logp_t.numpy(), val_t.numpy()
 
-                next_raw_obs, rewards, terminated, truncated, info = env.step(
+                raw_obs, rewards, terminated, truncated, info = env.step(
                     np.clip(actions_np, -1.0, 1.0)
                 )
                 buf_rewards[step_t] = rewards
-                buf_terminated[step_t] = terminated.astype(np.float32)
+                buf_terminated[step_t] = terminated
                 buf_truncated[step_t] = truncated
-
-                if np.any(truncated):
-                    final_obs = info["final_obs"]
-                    for env_i in np.flatnonzero(truncated):
-                        trunc_records.append((step_t, int(env_i), final_obs[env_i].copy()))
-
-                if info["episodes"]:
-                    recent_episodes.extend(info["episodes"])
-                raw_obs = next_raw_obs
+                for env_i in np.flatnonzero(truncated):
+                    trunc_records.append((step_t, int(env_i), info["final_obs"][env_i].copy()))
+                recent_episodes.extend(info["episodes"])
                 total_steps += num_envs
 
-            with torch.no_grad():
-                next_norm_obs = obs_rms.normalize(raw_obs, DEFAULT_OBS_CLIP)
-                last_values = agent.value(torch.from_numpy(next_norm_obs)).cpu().numpy()
-
+            last_values = value_of(raw_obs)
             trunc_values: dict[tuple[int, int], float] = {}
             if trunc_records:
-                trunc_raw = np.stack([rec[2] for rec in trunc_records], axis=0)
-                trunc_norm = obs_rms.normalize(trunc_raw, DEFAULT_OBS_CLIP)
-                with torch.no_grad():
-                    tv = agent.value(torch.from_numpy(trunc_norm)).cpu().numpy()
+                tv = value_of(np.stack([rec[2] for rec in trunc_records]))
                 for (st, ei, _), v_val in zip(trunc_records, tv, strict=True):
                     trunc_values[(st, ei)] = float(v_val)
 
@@ -435,24 +407,18 @@ def train_ppo(
                 gamma,
                 gae_lambda,
             )
-            returns = advantages + buf_values
-
             b_obs = torch.from_numpy(buf_obs.reshape(-1, OBS_DIM))
             b_actions = torch.from_numpy(buf_actions.reshape(-1, ACTION_DIM))
-            b_log_probs = torch.from_numpy(buf_log_probs.reshape(-1))
-            b_advantages = torch.from_numpy(advantages.reshape(-1))
-            b_returns = torch.from_numpy(returns.reshape(-1))
-
+            b_log_probs, b_advantages, b_returns = (
+                torch.from_numpy(a.reshape(-1))
+                for a in (buf_log_probs, advantages, advantages + buf_values)
+            )
             b_advantages = (b_advantages - b_advantages.mean()) / (b_advantages.std() + 1e-8)
 
             indices = np.arange(batch_size)
-            last_pg_loss = 0.0
-            last_v_loss = 0.0
-            last_ent = 0.0
-            last_kl = 0.0
+            last_pg_loss = last_v_loss = last_ent = last_kl = 0.0
             for _ in range(ppo_epochs):
                 np.random.shuffle(indices)
-                stop_early = False
                 for start in range(0, batch_size, minibatch_size):
                     mb_idx = torch.from_numpy(indices[start : start + minibatch_size])
                     _, new_logp, entropy, new_val = agent.act_and_eval(
@@ -461,19 +427,15 @@ def train_ppo(
                     log_ratio = new_logp - b_log_probs[mb_idx]
                     ratio = torch.exp(log_ratio)
                     with torch.no_grad():
-                        approx_kl = float(((ratio - 1.0) - log_ratio).mean().item())
-                    last_kl = approx_kl
-                    if approx_kl > 1.5 * target_kl:
-                        stop_early = True
+                        last_kl = float(((ratio - 1.0) - log_ratio).mean().item())
+                    if last_kl > kl_stop:
                         break
 
                     mb_adv = b_advantages[mb_idx]
                     pg_loss1 = -mb_adv * ratio
                     pg_loss2 = -mb_adv * torch.clamp(ratio, 1.0 - clip_coef, 1.0 + clip_coef)
                     pg_loss = torch.max(pg_loss1, pg_loss2).mean()
-
                     v_loss = 0.5 * ((new_val - b_returns[mb_idx]) ** 2).mean()
-
                     ent_loss = entropy.mean()
                     loss = pg_loss + vf_coef * v_loss - ent_coef * ent_loss
 
@@ -482,10 +444,9 @@ def train_ppo(
                     nn.utils.clip_grad_norm_(agent.parameters(), max_grad_norm)
                     optimizer.step()
 
-                    last_pg_loss = float(pg_loss.item())
-                    last_v_loss = float(v_loss.item())
+                    last_pg_loss, last_v_loss = float(pg_loss.item()), float(v_loss.item())
                     last_ent = float(ent_loss.item())
-                if stop_early:
+                if last_kl > kl_stop:  # the KL break above ends all remaining epochs too
                     break
 
             update_idx += 1
@@ -536,12 +497,12 @@ def train_ppo(
     layers = extract_mlp_layers(agent.actor)
 
     with tempfile.TemporaryDirectory() as tmp_dir:
-        tmp = Path(tmp_dir)
-        onnx_path = tmp / "policy.onnx"
-        json_path = tmp / "policy_weights.json"
-        ckpt_path = tmp / "ckpt.pt"
-        log_path = tmp / "train_log.json"
+        names = ("policy.onnx", "policy_weights.json", "ckpt.pt", "train_log.json")
+        onnx_path, json_path, ckpt_path, log_path = paths = [Path(tmp_dir) / n for n in names]
 
+        walk_gait = GaitTable.from_reference(
+            make_reference_gaits(build_model("position"))["walk"]
+        )
         parity_err = export_policy(
             layers,
             obs_mean,
@@ -550,36 +511,28 @@ def train_ppo(
             json_path,
             obs_clip=DEFAULT_OBS_CLIP,
             torch_actor=agent.actor,
+            walk_gait=walk_gait,
         )
         torch.save(
             {
                 "model_state_dict": agent.state_dict(),
-                "obs_mean": obs_mean.tolist(),
-                "obs_std": obs_std.tolist(),
+                "obs_mean": obs_mean.tolist(), "obs_std": obs_std.tolist(),
                 "obs_count": float(obs_rms.count),
                 # Latest Adam moments, even when an earlier best-eval model is exported.
                 "optimizer_state_dict": optimizer.state_dict(),
                 "obs_clip": DEFAULT_OBS_CLIP,
-                "steps": total_steps,
-                "elapsed_s": total_elapsed,
-                "seed": seed,
+                "steps": total_steps, "elapsed_s": total_elapsed, "seed": seed,
             },
             ckpt_path,
         )
         summary = {
-            "steps": total_steps,
-            "elapsed_s": round(total_elapsed, 3),
+            "steps": total_steps, "elapsed_s": round(total_elapsed, 3),
             "throughput_sps": round(total_steps / max(total_elapsed, 1e-6), 1),
-            "num_envs": num_envs,
-            "seed": seed,
-            "resumed": resume_ckpt is not None,
+            "num_envs": num_envs, "seed": seed, "resumed": resume_ckpt is not None,
             "log_std_init": log_std_init,
-            "lr_start": lr_start,
-            "lr_end": lr_end,
-            "ent_coef": ent_coef,
+            "lr_start": lr_start, "lr_end": lr_end, "ent_coef": ent_coef,
             "onnx_parity_err": parity_err,
-            "updates": log_entries,
-            "evals": eval_log,
+            "updates": log_entries, "evals": eval_log,
             "best_eval_update": best.update if best is not None else None,
         }
         log_path.write_text(json.dumps(summary, indent=2))
@@ -588,12 +541,7 @@ def train_ppo(
             f"({summary['throughput_sps']:.1f} steps/s), ONNX max parity err={parity_err:.3e}"
         )
 
-        return {
-            "policy.onnx": onnx_path.read_bytes(),
-            "policy_weights.json": json_path.read_bytes(),
-            "ckpt.pt": ckpt_path.read_bytes(),
-            "train_log.json": log_path.read_bytes(),
-        }
+        return {path.name: path.read_bytes() for path in paths}
 
 
 def _check_modal_deadline(deadline_s: float) -> None:
@@ -645,10 +593,8 @@ if app is not None:
     ) -> None:
         """Launch Modal CPU PPO training and write artifacts into rl/artifacts/."""
         _check_modal_deadline(deadline_s)
-        artifacts = train_remote.remote(
-            max_steps=steps, deadline_s=deadline_s, seed=seed, resume=resume
-        )
-        _write_artifacts(artifacts, ARTIFACTS_DIR)
+        kwargs = dict(max_steps=steps, deadline_s=deadline_s, seed=seed, resume=resume)
+        _write_artifacts(train_remote.remote(**kwargs), ARTIFACTS_DIR)
 
 
 def _write_artifacts(artifacts: dict[str, bytes], out_dir: Path) -> None:
@@ -660,21 +606,16 @@ def _write_artifacts(artifacts: dict[str, bytes], out_dir: Path) -> None:
 
 
 def _parse_args() -> argparse.Namespace:
-    parser = argparse.ArgumentParser(
-        description="Train residual PPO locally (--smoke) or via Modal."
-    )
+    description = "Train residual PPO locally (--smoke) or via Modal."
+    parser = argparse.ArgumentParser(description=description)
     parser.add_argument("--smoke", action="store_true", help="Run local CPU PPO smoke test.")
     parser.add_argument("--steps", type=int, default=None, help="Total environment steps.")
     parser.add_argument("--num-envs", type=int, default=None, help="Number of parallel envs.")
     parser.add_argument("--deadline-s", type=float, default=DEADLINE_S, help="Wall-clock cap (s).")
     parser.add_argument("--seed", type=int, default=0, help="Random seed.")
     parser.add_argument("--resume", action="store_true", help="Resume from artifacts/ckpt.pt.")
-    parser.add_argument(
-        "--out-dir",
-        type=Path,
-        default=ARTIFACTS_DIR / "smoke",
-        help="Output directory for artifacts.",
-    )
+    out_help = "Output directory for artifacts."
+    parser.add_argument("--out-dir", type=Path, default=ARTIFACTS_DIR / "smoke", help=out_help)
     return parser.parse_args()
 
 

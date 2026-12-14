@@ -1,15 +1,21 @@
 """Frozen RL observation, command, and residual action contract."""
 
+from __future__ import annotations
+
 import math
 from collections.abc import Mapping, Sequence
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any
 
-import mujoco
 import numpy as np
 
-from sim.duck import CROUCH_POSE
-from sim.gait import GaitSpec, ReferenceGait, generate_gait
-from sim.hal import JOINTS, SimHAL, is_real
-from sim.lqr import ramp_factor
+from sim.hal import CROUCH_POSE, JOINTS, ramp_factor, require_real, require_vec
+
+if TYPE_CHECKING:
+    import mujoco
+
+    from sim.gait import ReferenceGait
+    from sim.hal import SimHAL
 
 LEG_IDX: tuple[int, ...] = (0, 1, 2, 3, 4, 11, 12, 13, 14, 15)
 _LEG_IDX_ARR = np.asarray(LEG_IDX, dtype=np.intp)
@@ -31,26 +37,74 @@ COMMANDS: dict[str, tuple[float, float, float]] = {
 }
 
 
-def _validate_real(value: object, name: str) -> float:
-    """Validate that value is a finite non-bool real scalar and return float."""
-    if not is_real(value) or not math.isfinite(float(value)):
-        raise ValueError(f"{name} must be a finite real number: {value!r}")
-    return float(value)
+@dataclass(frozen=True)
+class GaitTable:
+    """Pure-NumPy periodic joint trajectory table (MuJoCo-free deployable sidecar)."""
 
+    period: float
+    qpos: np.ndarray
 
-def _validate_vec(values: object, length: int, name: str) -> np.ndarray:
-    """Validate a 1D numeric non-bool finite vector of expected length."""
-    raw = np.asarray(values)
-    if raw.dtype == np.bool_ or raw.dtype.kind not in ("i", "u", "f"):
-        raise ValueError(f"{name} must be a numeric vector, got dtype={raw.dtype}")
-    arr = raw.astype(np.float64, copy=False)
-    if arr.shape != (length,) or not np.all(np.isfinite(arr)):
-        raise ValueError(f"{name} must have shape ({length},) with finite values, got {arr.shape}")
-    return arr
+    def __post_init__(self) -> None:
+        period = require_real(self.period, "period", gt=0.0)
+        raw = np.asarray(self.qpos)
+        mixed_bool = isinstance(self.qpos, Sequence) and any(
+            (isinstance(row, np.ndarray) and row.dtype == np.bool_)
+            or (
+                isinstance(row, Sequence)
+                and not isinstance(row, str | bytes)
+                and any(isinstance(v, bool | np.bool_) for v in row)
+            )
+            for row in self.qpos
+        )
+        if (
+            mixed_bool
+            or raw.dtype.kind not in "iuf"
+            or raw.ndim != 2
+            or raw.shape[0] < 1
+            or raw.shape[1] != len(JOINTS)
+            or not np.all(np.isfinite(raw))
+        ):
+            raise ValueError(
+                f"qpos must have finite numeric shape (N, {len(JOINTS)}) with N >= 1, "
+                f"got {raw.shape} (dtype={raw.dtype})"
+            )
+        arr = np.array(raw, dtype=np.float64, copy=True)
+        arr.setflags(write=False)
+        object.__setattr__(self, "period", period)
+        object.__setattr__(self, "qpos", arr)
+
+    def targets(self, t: float) -> dict[str, float]:
+        """Return 16-joint logical targets at time t via periodic linear wrap interpolation."""
+        n = len(self.qpos)
+        phase = (require_real(t, "t") / self.period) % 1.0
+        phase = 0.0 if phase >= 1.0 else phase
+        k0 = int(math.floor(phase * n)) % n
+        alpha = phase * n - math.floor(phase * n)
+        k1 = (k0 + 1) % n
+        q = (1.0 - alpha) * self.qpos[k0] + alpha * self.qpos[k1]
+        return dict(zip(JOINTS, q.tolist(), strict=True))
+
+    @classmethod
+    def from_reference(cls, gait: ReferenceGait) -> GaitTable:
+        """Build a GaitTable snapshot from a MuJoCo-generated ReferenceGait."""
+        return cls(period=gait.spec.period, qpos=gait.qpos)
+
+    def to_dict(self) -> dict[str, Any]:
+        """Serialize to JSON-compatible dict."""
+        return {"period": self.period, "qpos": self.qpos.tolist()}
+
+    @classmethod
+    def from_dict(cls, data: Mapping[str, Any]) -> GaitTable:
+        """Deserialize and validate a GaitTable from a dict."""
+        if not isinstance(data, Mapping) or not {"period", "qpos"} <= data.keys():
+            raise ValueError("GaitTable dict must contain 'period' and 'qpos'")
+        return cls(period=data["period"], qpos=data["qpos"])
 
 
 def imu(hal: SimHAL) -> tuple[np.ndarray, np.ndarray]:
     """Return sim-only (projected_gravity, body_local_gyro) from the base freejoint."""
+    import mujoco
+
     mat = np.empty(9, dtype=np.float64)
     mujoco.mju_quat2Mat(mat, hal.data.qpos[3:7])
     proj_g = mat.reshape(3, 3).T @ np.array([0.0, 0.0, -1.0], dtype=np.float64)
@@ -66,14 +120,10 @@ def build_obs(
     period: float = GAIT_PERIOD_S,
 ) -> np.ndarray:
     """Build the 41-dim float32 policy observation in logical HAL joint space."""
-    prev_a_arr = _validate_vec(prev_a, ACTION_DIM, "prev_a")
-    cmd_arr = _validate_vec(cmd, 3, "cmd")
-    t_val = _validate_real(t_rel, "t_rel")
-    if t_val < 0.0:
-        raise ValueError(f"t_rel must be >= 0: {t_val!r}")
-    period_val = _validate_real(period, "period")
-    if period_val <= 0.0:
-        raise ValueError(f"period must be > 0: {period_val!r}")
+    prev_a_arr = require_vec(prev_a, ACTION_DIM, "prev_a")
+    cmd_arr = require_vec(cmd, 3, "cmd")
+    t_val = require_real(t_rel, "t_rel", lo=0.0)
+    period_val = require_real(period, "period", gt=0.0)
 
     obs = hal.read_obs()
     leg_q = obs.qpos[_LEG_IDX_ARR]
@@ -92,6 +142,8 @@ def build_obs(
 
 def make_reference_gaits(model: mujoco.MjModel) -> dict[str, ReferenceGait]:
     """Precompute reference gait trajectories for locomotion commands."""
+    from sim.gait import GaitSpec, generate_gait
+
     # 2 Hz waddle: 526/520 symmetric single-support substeps, -0.0244 m backward open-loop drift
     # (the policy must learn forward progress).
     spec = GaitSpec(
@@ -103,13 +155,11 @@ def make_reference_gaits(model: mujoco.MjModel) -> dict[str, ReferenceGait]:
 def ref_targets(
     t_rel: float,
     cmd: Sequence[float],
-    gaits: Mapping[str, ReferenceGait],
+    gaits: Mapping[str, Any],
 ) -> dict[str, float]:
     """Return 16-joint logical reference targets for a supported command."""
-    t_val = _validate_real(t_rel, "t_rel")
-    if t_val < 0.0:
-        raise ValueError(f"t_rel must be >= 0: {t_val!r}")
-    cmd_arr = _validate_vec(cmd, 3, "cmd")
+    t_val = require_real(t_rel, "t_rel", lo=0.0)
+    cmd_arr = require_vec(cmd, 3, "cmd")
 
     if np.allclose(cmd_arr, COMMANDS["stand"], atol=1e-6, rtol=0.0):
         return {**dict.fromkeys(JOINTS, 0.0), **CROUCH_POSE}
@@ -123,7 +173,7 @@ def ref_targets(
 def base_targets(
     t_rel: float,
     cmd: Sequence[float],
-    gaits: Mapping[str, ReferenceGait],
+    gaits: Mapping[str, Any],
 ) -> dict[str, float]:
     """Blend CROUCH_POSE to ref_targets via ramp_factor across all JOINTS."""
     ref = ref_targets(t_rel, cmd, gaits)
@@ -137,10 +187,10 @@ def base_targets(
 
 def apply_residual(base_targets: Mapping[str, float], action: np.ndarray) -> dict[str, float]:
     """Clip 10-dim residual action to [-1, 1], add to leg targets, zero head/antennas."""
-    action_arr = np.clip(_validate_vec(action, ACTION_DIM, "action"), -1.0, 1.0)
+    action_arr = np.clip(require_vec(action, ACTION_DIM, "action"), -1.0, 1.0)
     targets = dict.fromkeys(JOINTS, 0.0)
     for joint, delta in zip(LEG_JOINTS, ACTION_SCALE * action_arr, strict=True):
         if joint not in base_targets:
             raise ValueError(f"Missing leg joint in base_targets: {joint!r}")
-        targets[joint] = _validate_real(base_targets[joint], joint) + float(delta)
+        targets[joint] = require_real(base_targets[joint], joint) + float(delta)
     return targets
