@@ -25,8 +25,8 @@ from sim.rollout import run_standing_rollout
 CONTROL_HZ = 50
 CHUNK_SIZE = 10
 ENSEMBLE_M = 0.1
-OBS_DIM = 8
-ACTION_DIM = len(HEAD_JOINTS)
+HEAD_OBS_DIM = 8
+HEAD_ACTION_DIM = len(HEAD_JOINTS)
 
 _TEACHER_GAIN = 0.85
 _NECK_PITCH_SHARE = 0.3
@@ -180,14 +180,14 @@ class ChunkPolicy:
         y_mat = np.array(
             [ep.actions[t : t + chunk_size].reshape(-1) for ep, t in windows], dtype=np.float64
         )
-        reg = np.diag([ridge] * OBS_DIM + [1e-8])
+        reg = np.diag([ridge] * HEAD_OBS_DIM + [1e-8])
         weights = np.linalg.solve(x_mat.T @ x_mat + reg, x_mat.T @ y_mat)
         return cls(weights=weights, chunk_size=chunk_size)
 
     def predict_chunk(self, obs8: np.ndarray) -> np.ndarray:
         """Predict an action chunk of shape (chunk_size, 4) from an 8-dim observation."""
-        feat = np.append(require_vec(obs8, OBS_DIM, "obs8"), 1.0)
-        return (feat @ self.W).reshape(self.chunk_size, ACTION_DIM)
+        feat = np.append(require_vec(obs8, HEAD_OBS_DIM, "obs8"), 1.0)
+        return (feat @ self.W).reshape(self.chunk_size, HEAD_ACTION_DIM)
 
 
 class GazeAgent:
@@ -270,7 +270,7 @@ def evaluate_gaze(
 
     measure_t = RAMP_S if duration_s > RAMP_S else 0.0
     errs_deg: list[float] = []
-    head_cmd = head_cmd_dict(np.zeros(ACTION_DIM))
+    head_cmd = head_cmd_dict(np.zeros(HEAD_ACTION_DIM))
     ticks = itertools.count()
 
     def _controller(targets: dict[str, float], obs: Obs, _dt: float) -> dict[str, float]:
@@ -320,8 +320,8 @@ def export_dataset(demos: Sequence[DemoEpisode], out_dir: str | Path) -> dict[st
         "total_episodes": len(demos),
         "total_frames": sum(len(f) for f in frames),
         "features": {
-            "observation.state": {"shape": [OBS_DIM], "dtype": "float64"},
-            "action": {"shape": [ACTION_DIM], "dtype": "float64", "names": list(HEAD_JOINTS)},
+            "observation.state": {"shape": [HEAD_OBS_DIM], "dtype": "float64"},
+            "action": {"shape": [HEAD_ACTION_DIM], "dtype": "float64", "names": list(HEAD_JOINTS)},
             "next.done": {"shape": [1], "dtype": "bool"},
         },
         "policy_note": (

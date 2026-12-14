@@ -34,9 +34,8 @@ from cad.params import (  # noqa: E402
 from cad.sensory_head import build_sensory_head  # noqa: E402
 from cad.torso_bay import build_torso_bay  # noqa: E402
 from scripts import cad_check  # noqa: E402
-from sim.cad_payload import load_mass_props  # noqa: E402
+from sim.cad_payload import PARTS, load_mass_props  # noqa: E402
 
-PARTS = ("torso_base", "torso_edge", "head")
 FIXTURE = Path(__file__).resolve().parent / "fixtures/mass_props.json"
 # Datasheet M2.5 patterns, board short axis along X and long axis along Y (trunk frame, mm):
 # (board BOM name, hole centroid (x, y), hole spans (x, y), board edge -> hole offsets (-Y, +Y)).

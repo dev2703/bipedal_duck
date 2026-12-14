@@ -10,17 +10,12 @@ import mujoco
 import numpy as np
 
 from sim.hal import (
-    CROUCH_POSE as CROUCH_POSE,
-)
-from sim.hal import (
+    CROUCH_POSE,
     JOINTS,
     STALL_NM,
     ramp_factor,
     require_real,
     require_vec,
-)
-from sim.hal import (
-    RAMP_S as RAMP_S,
 )
 from sim.inertia import box_inertia, validated_inertia
 
