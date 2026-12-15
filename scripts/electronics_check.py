@@ -14,7 +14,7 @@ import ast
 import tempfile
 from pathlib import Path
 
-from electronics import kicad_gen, power_tree, spec
+from electronics import kicad_gen, pcb_check, pcb_gen, power_tree, spec
 from electronics.spec import Violation
 from firmware.pico2 import bno085, controller, protocol
 from firmware.pico2 import pins as pico_pins
@@ -82,6 +82,16 @@ def check_firmware_smoke() -> list[Violation]:
     return [Violation("firmware-smoke", k, "contract broken") for k, ok in checks.items() if not ok]
 
 
+def _check_stale(files: dict[str, Path], source_label: str) -> list[Violation]:
+    return [
+        Violation("kicad-stale", f"electronics/kicad/{f.name}",
+                  f"differs from {source_label} output; regenerate and commit")
+        for f in files.values()
+        if not (c := ROOT / "electronics" / "kicad" / f.name).is_file()
+        or c.read_bytes() != f.read_bytes()
+    ]
+
+
 def check_electronics(skus: tuple[str, ...]) -> tuple[list[Violation], list[str]]:
     out: list[Violation] = []
     header = f"{'sku':5s} {'rail':15s} {'Vmin loaded':>11s} {'peak A':>7s} {'fuse A':>7s}"
@@ -90,13 +100,7 @@ def check_electronics(skus: tuple[str, ...]) -> tuple[list[Violation], list[str]
         budget = power_tree.budget(sku)
         with tempfile.TemporaryDirectory(prefix=f"electronics_check_{sku}_") as tmp:
             files = kicad_gen.generate(Path(tmp), sku)
-            stale = [
-                Violation("kicad-stale", f"electronics/kicad/{f.name}",
-                          "differs from kicad_gen.generate output; regenerate and commit")
-                for f in files.values()
-                if not (c := ROOT / "electronics" / "kicad" / f.name).is_file()
-                or c.read_bytes() != f.read_bytes()
-            ]
+            stale = _check_stale(files, "kicad_gen.generate")
             erc_viols = list(kicad_gen.erc(files["sch"]))
             cli = kicad_gen.kicad_cli_erc(files["sch"])
         sku_viols = stale + list(power_tree.validate(sku)) + erc_viols + list(cli or [])
@@ -113,6 +117,37 @@ def check_electronics(skus: tuple[str, ...]) -> tuple[list[Violation], list[str]
     return out, rows
 
 
+def check_pcba() -> tuple[list[Violation], list[str]]:
+    """Regenerate carrier PCB + SVG into temp, check staleness/DRC/completeness and IPC table."""
+    with tempfile.TemporaryDirectory(prefix="pcba_check_") as tmp:
+        tmp_dir = Path(tmp)
+        files = pcb_gen.generate(tmp_dir)
+        files["svg"] = pcb_check.render_svg(files["pcb"], tmp_dir / "duck_carrier.svg")
+        stale = _check_stale(files, "pcb_gen.generate/render_svg")
+        drc_viols = list(pcb_check.drc(files["pcb"]))
+        comp = pcb_check.completeness(files["pcb"])
+        cli = pcb_check.kicad_cli_drc(files["pcb"])
+    viols = stale + drc_viols + list(cli or [])
+
+    ipc_hdr = f"{'ipc net group':23s} {'I (A)':>6s} {'1x 2oz':>8s} {'F+B ea':>8s} {'vias':>5s}"
+    rows = [ipc_hdr, "-" * len(ipc_hdr)]
+    for net, amps, single_mm, twin_mm, vias in pcb_check.ipc_table():
+        rows.append(f"{net:23s} {amps:6.1f} {single_mm:7.2f}  {twin_mm:7.2f}  {vias:5d}")
+    n_unplaced = sum(v.rule == "unplaced" for v in comp)
+    n_unrouted = sum(v.rule == "unrouted" for v in comp)
+    cli_state = "skipped" if cli is None else "ok" if not cli else "FAIL"
+    order_note = (
+        " — NOT ORDERABLE (complete placement/routing + KiCad 8 zone refill/DRC/Gerbers first)"
+        if cli is None or comp or viols
+        else " | ORDER-CHECK READY"
+    )
+    rows.append(
+        f"pcba: DRC {len(viols)} violation(s) | completeness {n_unplaced} unplaced, "
+        f"{n_unrouted} unrouted | kicad-cli {cli_state}{order_note}"
+    )
+    return viols, rows
+
+
 def main(argv: list[str] | None = None) -> int:
     argparse.ArgumentParser(description=__doc__.splitlines()[0]).parse_args(argv)
 
@@ -126,7 +161,11 @@ def main(argv: list[str] | None = None) -> int:
     found, rows = check_electronics(spec.SKUS)
     print(f"[{'ok' if not found else 'FAIL'}] electronics (validate/budget/generate/erc)")
     violations.extend(found)
-    print("", *rows, "", sep="\n")
+
+    pcb_found, pcb_rows = check_pcba()
+    print(f"[{'ok' if not pcb_found else 'FAIL'}] pcba (pcb_gen/drc/svg/cpl)")
+    violations.extend(pcb_found)
+    print("", *rows, "", *pcb_rows, "", sep="\n")
 
     for v in violations:
         print(f"VIOLATION [{v.rule}] {v.where}: {v.msg}")
