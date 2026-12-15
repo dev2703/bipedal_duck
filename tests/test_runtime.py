@@ -5,6 +5,7 @@ import json
 import math
 import subprocess
 import sys
+from itertools import pairwise
 from pathlib import Path
 
 import mujoco
@@ -22,6 +23,7 @@ from rl.spec import (
     OBS_DIM,
     SUBSTEPS,
     GaitTable,
+    ObsNoise,
     apply_residual,
     base_targets,
     build_obs,
@@ -56,7 +58,7 @@ from runtime.sts import (
     encode_packet,
 )
 from sim.duck import build_model
-from sim.hal import JOINTS, RAMP_S, Obs, pack_joints
+from sim.hal import JOINTS, MIN_UP_Z, RAMP_S, Obs, pack_joints
 from sim.lqr import settle
 from sim.rollout import DEFAULT_PUSHES, Push, StallMeter, has_fallen, push_at
 
@@ -241,6 +243,127 @@ def test_delay_ticks_shift_observations_by_k_ticks(model, k: int) -> None:
 def test_delay_ticks_rejects_negative_bool_and_non_int(model, bad) -> None:
     with pytest.raises(ValueError, match="delay_ticks"):
         SimRobot(settle(model, "position"), delay_ticks=bad)
+
+
+# --- sim-to-real knobs: IMU lag, actuator lag, sensor noise ----------------------------------
+
+_SHOVE = (Push(0.2, 0.3, (40.0, 0.0)),)  # topples the duck well inside 50 ticks
+_NOISE = ObsNoise(gravity=0.05, gyro=0.1, qpos=0.03, qvel=0.1)
+
+
+def _live_trace(model, n: int = 12) -> list[Obs]:
+    ref = SimRobot(settle(model, "position"))
+    return [ref.read()] + [ref.tick(_open_loop_pose(i)) for i in range(n)]
+
+
+def _assert_lagged(got: Obs, clock: Obs, imu: Obs) -> None:
+    """`t`/joints/torque/height from `clock`; only `gravity`/`gyro` from `imu`."""
+    assert (got.t, got.root_z, got.trunk_up_z) == (clock.t, clock.root_z, clock.trunk_up_z)
+    for field in ("qpos", "qvel", "torque"):
+        np.testing.assert_array_equal(getattr(got, field), getattr(clock, field), err_msg=field)
+    np.testing.assert_array_equal(got.gravity, imu.gravity)
+    np.testing.assert_array_equal(got.gyro, imu.gyro)
+
+
+def test_imu_delay_ticks_lags_only_gravity_and_gyro(model) -> None:
+    live = _live_trace(model)
+    assert all(not np.array_equal(a.gyro, b.gyro) for a, b in pairwise(live))
+    robot = SimRobot(settle(model, "position"), imu_delay_ticks=1)
+    _assert_lagged(robot.read(), live[0], live[0])
+    for i in range(12):
+        got = robot.tick(_open_loop_pose(i))
+        _assert_lagged(got, live[i + 1], live[i])
+        assert robot.read() is got
+
+
+@pytest.mark.parametrize(("d", "k"), [(1, 1), (2, 1), (1, 2)])
+def test_delay_ticks_stacks_on_imu_delay_ticks(model, d: int, k: int) -> None:
+    live = _live_trace(model)
+    robot = SimRobot(settle(model, "position"), delay_ticks=d, imu_delay_ticks=k)
+    for i in range(12):
+        got = robot.tick(_open_loop_pose(i))
+        _assert_lagged(got, live[max(0, i + 1 - d)], live[max(0, i + 1 - d - k)])
+
+
+def test_action_delay_ticks_holds_settled_ctrl_then_lags_one_tick(model) -> None:
+    pose = {**CROUCH_HOME, "head_yaw": 0.3}
+    ref = SimRobot(settle(model, "position"))
+    robot = SimRobot(settle(model, "position"), action_delay_ticks=1)
+    settled = robot.hal.data.ctrl.copy()
+    ref.tick(pose)
+    ref_t0 = ref.hal.data.ctrl.copy()
+    assert not np.array_equal(ref_t0, settled)  # the tick-0 command really moves ctrl
+    robot.tick(pose)
+    np.testing.assert_array_equal(robot.hal.data.ctrl, settled)  # zero jump on tick 0
+    robot.tick(CROUCH_HOME)
+    np.testing.assert_array_equal(robot.hal.data.ctrl, ref_t0)
+
+
+def _noisy_run(model, seed: int, n: int = 50, **kw) -> tuple[SimRobot, list[Obs]]:
+    robot = SimRobot(settle(model, "position"), pushes=_SHOVE, meter=StallMeter(), seed=seed, **kw)
+    obs = [robot.read()]
+    for i in range(n):
+        obs.append(robot.tick(_open_loop_pose(i)))
+        assert robot.read() is obs[-1] and robot.read() is robot.read()  # read() never redraws
+    return robot, obs
+
+
+def test_obs_noise_is_seeded_and_never_reaches_fall_or_meter(model) -> None:
+    clean, clean_obs = _noisy_run(model, 0)
+    a, a_obs = _noisy_run(model, 0, obs_noise=_NOISE)
+    b, b_obs = _noisy_run(model, 0, obs_noise=_NOISE)
+    c, c_obs = _noisy_run(model, 1, obs_noise=_NOISE)
+    for x, y in zip(a_obs, b_obs, strict=True):
+        _assert_obs_equal(x, y)
+    assert not np.array_equal(a_obs[0].gyro, c_obs[0].gyro)
+    assert not np.array_equal(a_obs[0].qpos, clean_obs[0].qpos)
+    for x, y in zip(a_obs, clean_obs, strict=True):
+        assert x.t == y.t
+        np.testing.assert_array_equal(x.torque, y.torque)
+    assert clean.sim_fell and clean.upright_s is not None
+    for r in (a, c):
+        assert r.sim_fell and r.upright_s == clean.upright_s
+        assert r.meter.n_samples == clean.meter.n_samples
+        assert r.meter.peak_pct() == clean.meter.peak_pct()
+        assert r.meter.rms_pct() == clean.meter.rms_pct()
+
+
+def test_sim_robot_tilt_safety_reads_perturbed_gravity(model) -> None:
+    # `gravity` noise pushes `-g[2] < MIN_UP_Z` while `trunk_up_z` stays ground truth:
+    # `runtime.loop` tilt safety must still trip via perturbed `obs.gravity`.
+    hal = settle(model, "position")
+    settled_obs = hal.read_obs()
+    noise = ObsNoise(gravity=2.0)
+    seed = next(
+        s
+        for s in range(64)
+        if float(-noise.apply(settled_obs, np.random.default_rng(s)).gravity[2]) < MIN_UP_Z
+    )
+    robot = SimRobot(hal, obs_noise=noise, seed=seed)
+    obs = robot.read()
+    assert obs.trunk_up_z >= MIN_UP_Z and not robot.sim_fell
+    assert float(-obs.gravity[2]) < MIN_UP_Z
+    reason, _ = run(
+        robot, HoldPose(), (0.0, 0.0, 0.0),
+        seconds=0.1, ramp_s=0.0, realtime=False, check_tilt=True,
+    )
+    assert reason == "fall" and not robot.sim_fell
+
+
+_BAD_KNOBS = [
+    *(
+        ({arg: bad}, ValueError, arg)
+        for arg in ("imu_delay_ticks", "action_delay_ticks", "seed")
+        for bad in (-1, True, 1.0, "2")
+    ),
+    ({"obs_noise": {"gyro": 0.1}}, TypeError, "obs_noise"),
+]
+
+
+@pytest.mark.parametrize(("kw", "exc", "match"), _BAD_KNOBS)
+def test_sim_to_real_knobs_reject_bad_values(model, kw: dict, exc: type, match: str) -> None:
+    with pytest.raises(exc, match=match):
+        SimRobot(settle(model, "position"), **kw)
 
 
 # --- scripted fake robot for ramp/run safety paths -------------------------------------------

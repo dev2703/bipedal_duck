@@ -9,7 +9,14 @@ from pathlib import Path
 import numpy as np
 import pytest
 
-from rl.eval_sim2sim import MIN_WALK_DIST_M, ScenarioResult, eval_scenario, run_suite
+from rl.eval_sim2sim import (
+    CAD_HEAD_KG,
+    MIN_WALK_DIST_M,
+    ScenarioResult,
+    eval_scenario,
+    run_stress_suite,
+    run_suite,
+)
 from rl.policy import NumpyPolicy, load_manifest, load_policy
 from rl.spec import (
     ACTION_DIM,
@@ -22,6 +29,7 @@ from rl.spec import (
     GaitTable,
 )
 from scripts.rl_lab import run_lab
+from sim.cad_payload import load_mass_props
 from sim.hal import CROUCH_POSE, JOINTS
 from sim.rollout import MAX_PEAK_PCT, MAX_RMS_PCT
 
@@ -405,6 +413,35 @@ def zero_suite(json_dir: Path) -> dict[str, ScenarioResult]:
     return {r.name: r for r in run_suite(load_policy(json_dir / "zero.json"))}
 
 
+GATED_NAMES = ["stand +0g", "walk vx=0.1 +0g", "walk +0g + pushes", "walk +100g"]
+STRESS_NAMES = [
+    "stand imu+1t",
+    "stand act+1t",
+    "stand noise",
+    "walk noise",
+    "walk +76.6g CAD",
+    "walk push +x",
+    "walk push -x",
+    "walk push +y",
+    "walk push -y",
+]
+
+
+def test_run_suite_keeps_exactly_the_four_scenarios(zero_suite) -> None:
+    assert list(zero_suite) == GATED_NAMES
+
+
+def test_stress_suite_is_nine_report_only_rows(json_dir: Path) -> None:
+    rows = run_stress_suite(load_policy(json_dir / "zero.json"), duration_s=0.2)
+    assert [r.name for r in rows] == STRESS_NAMES
+    assert all(len(r.name) <= 20 and r.gating is False for r in rows)
+
+
+def test_cad_head_kg_matches_tracked_mass_props() -> None:
+    props = load_mass_props(REPO_ROOT / "tests" / "fixtures" / "mass_props.json")
+    assert CAD_HEAD_KG == pytest.approx(props["parts"]["head"]["mass_kg"], abs=1e-4)
+
+
 def test_zero_residual_stand_passes(zero_suite: dict[str, ScenarioResult]) -> None:
     r = zero_suite["stand +0g"]
     assert r.gating and r.passed
@@ -466,3 +503,27 @@ def test_rl_lab_zero_residual_prints_table_and_fails(onnx_dir: Path) -> None:
         assert name in out
     assert "PASS" in out and "FAIL" in out and "not gated" in out
     assert "deployment path" in out and "not a cross-engine" in out
+
+
+def test_rl_lab_stress_reports_without_gating(json_dir: Path) -> None:
+    proc = subprocess.run(
+        [
+            sys.executable,
+            "-m",
+            "scripts.rl_lab",
+            "--stress",
+            "--duration",
+            "0.2",
+            "--policy",
+            str(json_dir / "zero.json"),
+        ],
+        cwd=REPO_ROOT,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    assert proc.returncode == 0, proc.stdout + proc.stderr
+    rows = [line for line in proc.stdout.splitlines() if " | " in line][1:]
+    assert [row.split(" | ")[0].rstrip() for row in rows] == STRESS_NAMES
+    assert all("not gated" in row for row in rows)
+    assert "deployment path" in proc.stdout and "not a cross-engine" in proc.stdout

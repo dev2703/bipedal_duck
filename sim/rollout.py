@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Standing rollout evaluator through the HAL contract, with pass/fail torque thresholds."""
 
 from collections.abc import Callable, Sequence
@@ -6,9 +7,7 @@ from typing import NamedTuple
 import numpy as np
 
 from sim.duck import standing_targets
-from sim.hal import JOINTS, RAMP_S, STALL_ARR, Obs, SimHAL, pack_joints
-from sim.hal import MIN_UP_Z as MIN_UP_Z
-from sim.hal import is_tilted as is_tilted
+from sim.hal import JOINTS, MIN_UP_Z, RAMP_S, STALL_ARR, Obs, SimHAL, pack_joints
 
 HEAD_BUDGET_G = 100
 FALL_Z = 0.12

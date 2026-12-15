@@ -7,18 +7,16 @@ import pytest
 
 from scripts.torque_sweep import run_rollout
 from sim.duck import build_model
-from sim.hal import JOINTS, MG90S_STALL_NM, STS3215_STALL_NM, Obs, SimHAL
+from sim.hal import JOINTS, MG90S_STALL_NM, MIN_UP_Z, STS3215_STALL_NM, Obs, SimHAL, is_tilted
 from sim.rollout import (
     DEFAULT_PUSHES,
     FALL_Z,
-    MIN_UP_Z,
     PUSH_DUR_S,
     PUSH_N,
     Push,
     StallMeter,
     budget_ceiling,
     has_fallen,
-    is_tilted,
     push_at,
     run_standing_rollout,
 )

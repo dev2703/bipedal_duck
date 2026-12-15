@@ -12,6 +12,7 @@ import numpy as np
 import pytest
 
 from rl.env import VecDuckEnv, _compute_reward
+from rl.eval_sim2sim import CAD_HEAD_KG
 from rl.policy import NumpyPolicy
 from rl.spec import (
     ACTION_DIM,
@@ -23,6 +24,8 @@ from rl.spec import (
     LEG_JOINTS,
     OBS_DIM,
     GaitTable,
+    ObsNoise,
+    Sim2Real,
     apply_residual,
     base_targets,
     build_obs,
@@ -368,6 +371,9 @@ obs = Obs(0.0, z, z, z, None, 1.0, np.array([0.0, 0.0, -1.0]), np.array([0.1, -0
 vec = build_obs(obs, np.zeros(len(LEG_JOINTS)), 0.25, COMMANDS["walk"])
 assert vec.shape == (OBS_DIM,) and vec.dtype == np.float32
 assert np.allclose(vec[:6], [0.0, 0.0, -1.0, 0.1, -0.2, 0.3])
+from rl.spec import ObsNoise, Sim2Real
+io = Sim2Real(imu_delay_ticks=1, noise=ObsNoise(gyro=0.1), rng=np.random.default_rng(0))
+assert io.observe(obs).t == 0.0 and io.command("x") == "x"
 assert "sim.gait" not in sys.modules and sys.modules["mujoco"] is None
 print("MUJOCO_FREE_OK")
 """
@@ -392,6 +398,106 @@ def test_spec_and_policy_import_and_run_without_mujoco() -> None:
 def test_export_onnx_imports_without_mujoco() -> None:
     pytest.importorskip("onnx")
     _run_mujoco_free(", rl.export_onnx")
+
+
+# --- rl.spec.ObsNoise + Sim2Real (MuJoCo-free sim-to-real channel) ---------------------------
+
+_NOISE_FIELDS = ("gravity", "gyro", "qpos", "qvel")
+
+
+def _tick_obs(i: int) -> Obs:
+    """Distinct synthetic Obs per tick so every output field's source tick is identifiable."""
+    q = np.full(len(JOINTS), float(i))
+    return Obs(
+        t=0.02 * i,
+        qpos=q,
+        qvel=-q,
+        torque=2.0 * q,
+        root_z=0.2 + i,
+        trunk_up_z=0.9,
+        gravity=np.array([0.01 * i, 0.0, -1.0]),
+        gyro=np.array([0.0, float(i), 0.0]),
+    )
+
+
+@pytest.mark.parametrize("field", _NOISE_FIELDS)
+@pytest.mark.parametrize("bad", [-0.1, math.nan, math.inf, True])
+def test_obs_noise_rejects_negative_non_finite_and_bool(field: str, bad) -> None:
+    with pytest.raises(ValueError, match=f"ObsNoise.{field}"):
+        ObsNoise(**{field: bad})
+
+
+def test_obs_noise_zero_default_returns_obs_untouched() -> None:
+    rng = np.random.default_rng(0)
+    state = rng.bit_generator.state
+    assert ObsNoise().apply(_HW_OBS, rng) is _HW_OBS
+    assert rng.bit_generator.state == state  # no draws
+
+
+def test_obs_noise_apply_fixed_order_no_mutation_no_renormalise() -> None:
+    noise = ObsNoise(gravity=0.05, gyro=0.1, qpos=0.03, qvel=0.2)
+    obs = replace(_tick_obs(3), gravity=np.array([0.0, 0.0, -1.0]))
+    before = {f: getattr(obs, f).copy() for f in _NOISE_FIELDS}
+    out = noise.apply(obs, np.random.default_rng(42))
+    again = noise.apply(obs, np.random.default_rng(42))
+    for f in _NOISE_FIELDS:
+        np.testing.assert_array_equal(getattr(obs, f), before[f], err_msg=f)  # input not mutated
+        np.testing.assert_array_equal(getattr(out, f), getattr(again, f), err_msg=f)
+    ref = np.random.default_rng(42)  # draw order: gravity(3), gyro(3), qpos(16), qvel(16)
+    for f in _NOISE_FIELDS:
+        sigma, clean = getattr(noise, f), getattr(obs, f)
+        np.testing.assert_array_equal(getattr(out, f), clean + ref.normal(0.0, sigma, clean.shape))
+    assert (out.t, out.root_z, out.trunk_up_z) == (obs.t, obs.root_z, obs.trunk_up_z)
+    assert out.torque is obs.torque
+    assert abs(float(np.linalg.norm(out.gravity)) - 1.0) > 1e-6  # gravity is NOT renormalised
+    other = noise.apply(obs, np.random.default_rng(43))
+    assert not np.array_equal(other.gyro, out.gyro)
+
+
+@pytest.mark.parametrize("field", ["gravity", "gyro"])
+def test_obs_noise_apply_requires_imu(field: str) -> None:
+    with pytest.raises(ValueError, match=f"obs.{field}"):
+        ObsNoise(qpos=0.1).apply(replace(_HW_OBS, **{field: None}), np.random.default_rng(0))
+
+
+def test_sim2real_is_identity_when_off() -> None:
+    for io in (Sim2Real(), Sim2Real(noise=ObsNoise(), rng=np.random.default_rng(0))):
+        for i in range(4):
+            x, targets = _tick_obs(i), {"left_knee": float(i)}
+            assert io.observe(x) is x
+            assert io.command(targets) is targets
+
+
+@pytest.mark.parametrize("k", [1, 3])
+def test_sim2real_imu_delay_lags_only_gravity_and_gyro(k: int) -> None:
+    io = Sim2Real(imu_delay_ticks=k)
+    for n in range(8):
+        got, live, lag = io.observe(_tick_obs(n)), _tick_obs(n), _tick_obs(max(0, n - k))
+        assert (got.t, got.root_z, got.trunk_up_z) == (live.t, live.root_z, live.trunk_up_z)
+        for f in ("qpos", "qvel", "torque"):
+            np.testing.assert_array_equal(getattr(got, f), getattr(live, f), err_msg=f)
+        np.testing.assert_array_equal(got.gravity, lag.gravity)  # tick-0 pads the first k
+        np.testing.assert_array_equal(got.gyro, lag.gyro)
+
+
+@pytest.mark.parametrize("k", [1, 2])
+def test_sim2real_action_delay_holds_k_ticks_then_fifo(k: int) -> None:
+    io = Sim2Real(action_delay_ticks=k)
+    assert [io.command(i) for i in range(6)] == [None] * k + list(range(6 - k))
+
+
+@pytest.mark.parametrize("arg", ["imu_delay_ticks", "action_delay_ticks"])
+@pytest.mark.parametrize("bad", [-1, True, 1.0, "1", None])
+def test_sim2real_rejects_bad_ticks(arg: str, bad) -> None:
+    with pytest.raises(ValueError, match=arg):
+        Sim2Real(**{arg: bad})
+
+
+def test_sim2real_rejects_noise_without_rng_and_non_obs_noise() -> None:
+    with pytest.raises(ValueError, match="rng"):
+        Sim2Real(noise=ObsNoise(gyro=0.1))
+    with pytest.raises(TypeError, match="ObsNoise"):
+        Sim2Real(noise={"gyro": 0.1}, rng=np.random.default_rng(0))
 
 
 # --- rl.env.VecDuckEnv -------------------------------------------------------------------------
@@ -544,6 +650,165 @@ def test_env_spawn_workers_match_threaded_env() -> None:
     assert got[3].all() and len(got[4]["episodes"]) == 2
     assert all(set(ep) == EP_KEYS for ep in got[4]["episodes"])
     assert all(p.exitcode == 0 for p in procs)  # workers returned cleanly on "close"
+
+
+# --- VecDuckEnv sim-to-real knobs ------------------------------------------------------------
+
+_NOISE = ObsNoise(gravity=0.05, gyro=0.1, qpos=0.03, qvel=0.1)
+
+
+def _clean_signals(env: VecDuckEnv, steps: int, seed: int = 0) -> list:
+    """Reward-side outputs only (obs legitimately differ under lag/noise)."""
+    rng = np.random.default_rng(11)
+    env.reset(seed=seed)
+    out = []
+    for _ in range(steps):
+        _, rew, term, trunc, info = env.step(rng.uniform(-1.0, 1.0, (env.num_envs, ACTION_DIM)))
+        out += [rew, term, trunc, json.dumps(info["episodes"], sort_keys=True)]
+    return out
+
+
+def _assert_same(xs: list, ys: list) -> None:
+    assert len(xs) == len(ys)
+    for x, y in zip(xs, ys, strict=True):
+        if isinstance(x, str):
+            assert x == y
+        else:
+            np.testing.assert_array_equal(x, y)
+
+
+def test_env_degenerate_delay_range_draws_no_rng() -> None:
+    kw = {"max_episode_steps": 4, "randomize": True, **FAST}
+    with VecDuckEnv(2, **kw) as base, VecDuckEnv(2, imu_delay_range=(1, 1), **kw) as lagged:
+        want, got = _clean_signals(base, 12), _clean_signals(lagged, 12)
+        states = [[w.rng.bit_generator.state for w in e._workers] for e in (base, lagged)]
+    assert sum(len(json.loads(ep)) for ep in want[3::4]) >= 4  # >= 2 resets per env
+    _assert_same(got, want)
+    assert states[0] == states[1]
+    # Positive control: a (0, 1) range draws once per reset, so later episodes diverge.
+    with VecDuckEnv(2, imu_delay_range=(0, 1), **kw) as drawn:
+        diverged = _clean_signals(drawn, 12)
+    assert any(not np.array_equal(x, y) for x, y in zip(diverged[0::4], want[0::4], strict=True))
+
+
+def test_env_step_before_reset_uses_identity_channel() -> None:
+    with VecDuckEnv(1, **FAST) as env:
+        obs, rew, *_ = env.step(np.zeros((1, ACTION_DIM)))
+    assert obs.shape == (1, OBS_DIM) and np.all(np.isfinite(obs)) and np.all(np.isfinite(rew))
+
+
+def _open_loop(env: VecDuckEnv, steps: int) -> tuple[list[np.ndarray], list[np.ndarray]]:
+    act = np.full((env.num_envs, ACTION_DIM), 0.3)
+    obs, rews = [env.reset(seed=0)], []
+    for _ in range(steps):
+        o, r, term, trunc, _ = env.step(act)
+        assert not term.any() and not trunc.any()  # no auto-reset inside the window
+        obs.append(o)
+        rews.append(r)
+    return obs, rews
+
+
+def test_env_imu_delay_lags_only_imu_features() -> None:
+    kw = {"max_episode_steps": 50, "randomize": False, **FAST}
+    with VecDuckEnv(1, **kw) as live_env, VecDuckEnv(1, imu_delay_range=(1, 1), **kw) as lag_env:
+        (obs0, rew0), (obsd, rewd) = _open_loop(live_env, 10), _open_loop(lag_env, 10)
+    np.testing.assert_array_equal(obsd[0], obs0[0])
+    for n in range(1, 11):
+        np.testing.assert_array_equal(obsd[n][:, :6], obs0[n - 1][:, :6])
+        np.testing.assert_array_equal(obsd[n][:, 6:], obs0[n][:, 6:])
+    assert any(not np.array_equal(obs0[n][:, :6], obs0[n - 1][:, :6]) for n in range(1, 11))
+    _assert_same(rewd, rew0)
+
+
+def _ctrl(env: VecDuckEnv) -> np.ndarray:
+    w = env._workers[0]
+    return w.slots[w.active_payload].hal.data.ctrl.copy()
+
+
+def test_env_action_delay_holds_settled_ctrl_then_applies_previous_command() -> None:
+    kw = {"max_episode_steps": 50, "randomize": False, **FAST}
+    act = np.full((1, ACTION_DIM), 0.5)
+    with VecDuckEnv(1, **kw) as ref, VecDuckEnv(1, action_delay_range=(1, 1), **kw) as env:
+        ref.reset(seed=0)
+        env.reset(seed=0)
+        settled = _ctrl(env)
+        ref.step(act)
+        ref_t0 = _ctrl(ref)
+        env.step(act)
+        assert not np.array_equal(ref_t0, settled)  # tick-0 command really moves ctrl
+        np.testing.assert_array_equal(_ctrl(env), settled)  # zero jump on tick 0
+        env.step(np.zeros_like(act))  # a different command: ctrl must show the queued tick-0 one
+        np.testing.assert_array_equal(_ctrl(env), ref_t0)
+
+
+def test_env_obs_noise_is_seeded_and_reward_stays_clean() -> None:
+    kw = {"max_episode_steps": 4, "randomize": False, **FAST}
+    with (
+        VecDuckEnv(2, **kw) as clean,
+        VecDuckEnv(2, obs_noise=_NOISE, **kw) as a,
+        VecDuckEnv(2, obs_noise=_NOISE, **kw) as b,
+    ):
+        ra, rb, rc = _rollout(a, 10), _rollout(b, 10), _rollout(clean, 10)
+        _assert_same(ra, rb)
+        assert not np.array_equal(a.reset(seed=0), a.reset(seed=1))
+        _assert_same(_clean_signals(a, 10), _clean_signals(clean, 10))  # spans auto-resets
+    assert not np.array_equal(ra[0], rc[0])  # noise really reaches the policy obs
+
+
+def test_env_obs_noise_preserves_randomization_stream() -> None:
+    kw = {"max_episode_steps": 4, "randomize": True, **FAST}
+    with VecDuckEnv(2, **kw) as clean, VecDuckEnv(2, obs_noise=_NOISE, **kw) as noisy:
+        want, got = _clean_signals(clean, 12), _clean_signals(noisy, 12)
+        states = [[w.rng.bit_generator.state for w in e._workers] for e in (clean, noisy)]
+        rc, rn = _rollout(clean, 12), _rollout(noisy, 12)
+    assert sum(len(json.loads(ep)) for ep in want[3::4]) >= 4  # >= 2 resets per env
+    _assert_same(got, want)
+    assert states[0] == states[1]
+    assert not np.array_equal(rn[0], rc[0])
+
+
+_BAD_RANGES = ((-1, 0), (2, 1), (0.5, 1), (True, 1), (0, 1, 2), "01", 1)
+
+
+@pytest.mark.parametrize("arg", ["imu_delay_range", "action_delay_range"])
+@pytest.mark.parametrize("bad", _BAD_RANGES, ids=[repr(b) for b in _BAD_RANGES])
+def test_env_rejects_bad_delay_ranges_before_workers(monkeypatch, arg: str, bad) -> None:
+    def boom(*_a, **_k):
+        raise AssertionError("workers built before validation")
+
+    monkeypatch.setattr("rl.env._make_workers", boom)
+    monkeypatch.setattr("rl.env.mp.get_context", boom)
+    for use_mp in (True, False):
+        with pytest.raises(ValueError, match=arg):
+            VecDuckEnv(1, use_mp=use_mp, **{arg: bad})
+
+
+def test_env_rejects_non_obs_noise_before_workers(monkeypatch) -> None:
+    monkeypatch.setattr("rl.env._make_workers", lambda *a: pytest.fail("workers built"))
+    with pytest.raises(TypeError, match="obs_noise"):
+        VecDuckEnv(1, obs_noise={"gyro": 0.1})
+
+
+def test_env_spawn_matches_thread_with_all_knobs() -> None:
+    kw = {
+        "max_episode_steps": 4,
+        "randomize": True,
+        "imu_delay_range": (0, 2),
+        "action_delay_range": (0, 1),
+        "obs_noise": _NOISE,
+        **FAST,
+    }
+    with VecDuckEnv(2, use_mp=True, **kw) as mp_env, VecDuckEnv(2, **kw) as th_env:
+        got, want = _rollout(mp_env, 6), _rollout(th_env, 6)
+    _assert_same(got, want)
+
+
+def test_env_cad_head_payload_constructs_and_steps() -> None:
+    with VecDuckEnv(1, payloads_kg=(CAD_HEAD_KG,), max_episode_steps=3) as env:
+        obs = env.reset(seed=0)
+        for _ in range(3):
+            obs, rew, term, _, _ = env.step(np.zeros((1, ACTION_DIM)))
+    assert np.all(np.isfinite(obs)) and np.all(np.isfinite(rew)) and not term.any()
 
 
 _REWARD_STAND = {
