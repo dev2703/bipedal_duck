@@ -47,8 +47,7 @@ HOLE_KEEPOUT_R_MM = STANDOFF_OD_MM / 2.0
 IPC_DT_C = 20.0
 IPC_K_OUTER = 0.048
 IPC_K_INNER = 0.024
-VIA_AMPS = 1.0  # est.: 0.3 mm drill current rating
-GND_PLANE_AMPS = 50.0  # est.: continuous 0.5 oz In1.Cu plane; verify plane necks in KiCad 8
+VIA_AMPS = 1.0  # est.: 0.3 mm drill current rating; In1.Cu (0.5 oz) is NOT credited below
 CU_THICKNESS_MM = {"F.Cu": 0.070, "In1.Cu": 0.0175, "In2.Cu": 0.0175, "B.Cu": 0.070}
 MOUNT_REFS = ("H1", "H2", "H3", "H4")  # H<i> sits at CARRIER_PCB_HOLES_MM[i - 1].
 BOARD_THICKNESS_MM = 1.6
@@ -79,18 +78,18 @@ POWER_PATHS: tuple[tuple[str, tuple[str, ...], tuple[str, ...], str], ...] = tup
         ("2S_FUSED", "F_MAIN.2", "Q_RP.5", "2S_BATT"),
         ("2S_PROTECTED", "Q_RP.1 Q_RP.2 Q_RP.3", "K_ESTOP.11", "2S_BATT"),
         ("2S_SERVO", "K_ESTOP.14",
-         "J_STS_L.2 J_STS_R.2 J_STS_H.2 J_STS_L2.2 J_STS_R2.2 F_ANT.1", "2S_SERVO"),
+         "J_STS_L.2 J_STS_R.2 J_STS_H.2 F_ANT.1", "2S_SERVO"),
         ("2S_ANT_FUSED", "F_ANT.2", "U_ANT_BEC.5", "5V_ANTENNA_BEC"),
+        ("SW_ANT", "U_ANT_BEC.6", "L_ANT.1", "5V_ANTENNA_BEC"),
         ("5V_ANTENNA_BEC", "L_ANT.2", "J_ANT_L.2 J_ANT_R.2", "5V_ANTENNA_BEC"),
         ("2S_SBC_FUSED", "F_SBC.2", "Q_OR.1 Q_OR.2 Q_OR.3", "5V_SBC"),
         ("2S_SBC_HOLDUP", "Q_OR.5", "U_SBC_BUCK.4 U_SBC_BUCK.5 U_SBC_BUCK.6", "5V_SBC"),
+        ("SW_SBC", "U_SBC_BUCK.11 U_SBC_BUCK.12", "L_SBC.1", "5V_SBC"),
         ("5V_SBC", "L_SBC.2", "J_SBC_PWR.1 J_SBC_PWR.2", "5V_SBC"),
-        ("GND", "J_BATT.2", "J_STS_L.1 J_STS_R.1 J_STS_H.1", "2S_SERVO"),
-        ("GND", "J_BATT.2", "U_SBC_BUCK.2 U_SBC_BUCK.3 U_SBC_BUCK.15", "5V_SBC"),
-        ("GND", "J_BATT.2", "J_SBC_PWR.3 J_SBC_PWR.4", "5V_SBC"),
         ("GND", "J_BATT.2",
-         "K_ESTOP.A2 U_PICO2.3 U_PICO2.8 U_PICO2.13 U_PICO2.18 U_PICO2.23 U_PICO2.28 "
-         "U_PICO2.33 U_PICO2.38", "3V3_PICO"),
+         "K_ESTOP.A2 J_STS_L.1 J_STS_R.1 J_STS_H.1 U_SBC_BUCK.2 U_SBC_BUCK.3 U_SBC_BUCK.15 "
+         "U_PICO2.3 U_PICO2.8 U_PICO2.13 U_PICO2.18 U_PICO2.23 U_PICO2.28 U_PICO2.33 "
+         "U_PICO2.38 J_SBC_PWR.3 J_SBC_PWR.4", "2S_BATT"),
     )
 )
 
@@ -859,23 +858,15 @@ def _rule_ampacity(board: Board) -> Iterator[Violation]:
     index: dict[str, list[Node]] = defaultdict(list)
     for i, pad in enumerate(board.pads()):
         index[f"{pad.ref}.{pad.number}"].append(("pad", i))
-    plane_on = _plane(board)[0]
-    has_gnd_copper = bool(plane_on) or any(
-        x.net == "GND" for x in (*board.tracks, *board.vias)
-    )
     for net, sources, sinks, rail in POWER_PATHS:
-        src_nodes = [n for s in sources for n in index[s]]
-        sink_nodes = [n for s in sinks for n in index[s]]
-        if net == "GND":
-            if not src_nodes or not sink_nodes or not has_gnd_copper:
-                continue
-            edges = _graph(board, net) + [(u, ("plane",), GND_PLANE_AMPS) for u in plane_on]
-        else:
-            if not any(t.net == net for t in board.tracks):
-                continue  # unrouted nets are completeness() findings
-            edges = _graph(board, net)
+        if not any(t.net == net for t in board.tracks):
+            continue  # unrouted nets are completeness() findings
         need = _max_fuse(rail)
-        flow = _max_flow(edges, src_nodes, sink_nodes)
+        flow = _max_flow(
+            _graph(board, net),
+            [n for s in sources for n in index[s]],
+            [n for s in sinks for n in index[s]],
+        )
         if flow < need - 1e-6:
             yield Violation("ampacity", net, f"carries {flow:.2f} A, needs {need:g} A")
 

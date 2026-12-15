@@ -246,7 +246,9 @@ def test_write_jlcpcb_cpl_rows(tmp_path: Path) -> None:
     assert _cpl(base) == [CPL_HEADER, buck]  # THT J_BATT never; DNP C_HOLD_1 not on base
     assert _cpl(edge) == [CPL_HEADER, hold, buck]
     for sku, bad in (("pro", placement), ("base", {"U_SBC_BUCK": (1.0, 1.0, 45)}),
-                     ("base", {"R_BOGUS": (1.0, 1.0, 0)})):
+                     ("base", {"R_BOGUS": (1.0, 1.0, 0)}),
+                     ("base", {"U_SBC_BUCK": (float("nan"), 1.0, 0)}),
+                     ("base", {"U_SBC_BUCK": (1.0, float("inf"), 0)})):
         with pytest.raises(ValueError):
             pcb_gen.write_jlcpcb_cpl(tmp_path / "bad.csv", sku, bad)
 
@@ -490,6 +492,7 @@ def test_kicad_pro_rules_match_checker() -> None:
     assert rules["min_hole_clearance"] == pcb_check.HOLE_CLEARANCE_MM
     assert rules["min_through_hole_annular_width"] == pcb_check.MIN_ANNULAR_MM
     assert rules["min_track_width"] == pcb_check.MIN_TRACK_MM
+    assert rules["min_via_annular_width"] == pcb_check.MIN_ANNULAR_MM
     assert rules["min_via_diameter"] == pcb_check.MIN_VIA_DIA_MM
     assert rules["min_via_drill"] == pcb_check.MIN_VIA_DRILL_MM
     under_1_5 = {fp.name for fp in FOOTPRINTS.values() if fp.height_mm <= 1.5}
@@ -511,30 +514,30 @@ def test_clearance_rule_enforces_npth_hole_clearance(tmp_path: Path) -> None:
     }
 
 
-def test_ampacity_uses_gnd_plane(tmp_path: Path) -> None:
-    assert pcb_check.drc(COMMITTED) == []
-    # Shrunk plane isolates J_BATT.2 even with zero GND tracks on the board.
-    shrunk = _replace(tmp_path, "(xy 59.5 87.5) (xy 0.5 87.5)", "(xy 59.5 75) (xy 0.5 75)")
-    assert [(v.where, v.msg) for v in _drc(shrunk, "ampacity")] == [
-        ("GND", "carries 0.00 A, needs 0.5 A")
+def test_ampacity_rejects_uncredited_gnd_plane_and_checks_switch_nodes(tmp_path: Path) -> None:
+    # Even an unbroken 59 mm 0.5 oz In1.Cu plane carries only 18.87 A (< 25 A) and is not credited.
+    assert pcb_check.ipc_amps(59.0, "In1.Cu") == pytest.approx(18.87, abs=0.02)
+    gnd_pts = ((21.95, 83.6), (21.95, 60.0), (14.45, 60.0), (14.45, 52.89))
+    thin = _append(tmp_path, *_route(gnd_pts, "GND", 0.2))
+    assert [(v.where, v.msg) for v in _drc(thin, "ampacity")] == [
+        ("GND", "carries 1.67 A, needs 25 A")
     ]
-    # Placing 7 A U_SBC_BUCK at (24, 26): 1 GND via fails ampacity; 7 stitched vias pass.
-    buck = _placed(tmp_path / "buck", U_SBC_BUCK=(24.0, 26.0, 0))
-    buck_text = buck.read_text(encoding="utf-8")
-    one_via = _append_text(tmp_path / "one.kicad_pcb", buck_text, _via(24.0, 26.0, "GND"))
-    assert [(v.where, v.msg) for v in _drc(one_via, "ampacity")] == [
-        ("GND", "carries 1.00 A, needs 7 A")
-    ]
-    seven_vias = _append_text(
-        tmp_path / "seven" / "board.kicad_pcb",
-        buck_text,
-        *(_via(x, y, "GND") for x, y in ((23.6, 25.6), (24.4, 25.6), (23.6, 26.4), (24.4, 26.4))),
-        _seg((24.0, 26.0), (24.0, 30.2), "GND", w=0.5),
-        _seg((24.0, 30.2), (22.8, 30.2), "GND", w=0.8),
-        _seg((24.0, 30.2), (25.2, 30.2), "GND", w=0.8),
-        *(_via(x, 30.2, "GND") for x in (22.8, 24.0, 25.2)),
+    twin = _append(tmp_path, *_route(gnd_pts, "GND", 3.3), *_route(gnd_pts, "GND", 3.3, "B.Cu"))
+    assert _drc(twin, "ampacity") == []
+
+    # Switch node SW_SBC must also meet its 7 A rail budget.
+    sw_board = _placed(tmp_path / "sw", U_SBC_BUCK=(24.0, 26.0, 0), L_SBC=(32.0, 26.0, 0))
+    sw_text = sw_board.read_text(encoding="utf-8")
+    sw_thin = _append_text(
+        tmp_path / "sw_thin.kicad_pcb", sw_text, _seg((25.725, 26.0), (28.975, 26.0), "SW_SBC", 0.2)
     )
-    assert pcb_check.drc(seven_vias) == []
+    assert [(v.where, v.msg) for v in _drc(sw_thin, "ampacity")] == [
+        ("SW_SBC", "carries 1.67 A, needs 7 A")
+    ]
+    sw_wide = _append_text(
+        tmp_path / "sw_wide.kicad_pcb", sw_text, _seg((25.725, 26.0), (28.975, 26.0), "SW_SBC", 1.5)
+    )
+    assert _drc(sw_wide, "ampacity") == []
 
 
 def test_edge_rule_checks_npth_holes(tmp_path: Path) -> None:

@@ -317,10 +317,13 @@ def _gnd_zone_node(gnd_id: int) -> SexprTree:
 
 
 def _validate_placement(placement: Mapping[str, tuple[float, float, int]]) -> None:
-    for ref, (_, _, rot) in placement.items():
+    for ref, (x, y, rot) in placement.items():
         if ref not in spec.BOARD_PARTS:
             raise ValueError(f"Unknown refdes in placement: {ref!r}")
-        if rot not in _VALID_ROTS:
+        for axis, val in (("x", x), ("y", y)):
+            if not isinstance(val, (int, float)) or isinstance(val, bool) or not math.isfinite(val):
+                raise ValueError(f"{ref}: {axis} must be finite, got {val!r}")
+        if isinstance(rot, bool) or rot not in _VALID_ROTS:
             raise ValueError(f"{ref}: rotation must be one of {sorted(_VALID_ROTS)}, got {rot!r}")
 
 
@@ -386,6 +389,7 @@ def _render_pro() -> str:
                     "min_hole_to_hole": 0.5,
                     "min_through_hole_annular_width": 0.15,
                     "min_track_width": 0.2,
+                    "min_via_annular_width": 0.15,
                     "min_via_diameter": 0.6,
                     "min_via_drill": 0.3,
                 },

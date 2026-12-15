@@ -269,7 +269,7 @@ _ENTRIES: tuple[Footprint, ...] = (
             Pad("1", "thru_hole", "roundrect", 0.0, 0.0, 6.0, 6.0, 4.5),
             Pad("2", "thru_hole", "circle", 7.2, 0.0, 6.0, 6.0, 4.5),
         ),
-        (-4.65, -4.30, 11.85, 4.30),  # 8.1 mm XT60 body + 0.25 mm IPC courtyard margin (pads Ø6 mm)
+        (-4.65, -4.30, 11.85, 4.30),  # 8.1 mm est. XT60 body + 0.25 mm IPC margin; verify fab dwg
         16.5,  # est.
     ),
     Footprint(

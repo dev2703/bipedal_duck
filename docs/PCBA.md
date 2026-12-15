@@ -43,32 +43,32 @@ At dT = 20 C, 2 oz outer copper, and 1.0 A/via est. (`electronics/pcb_check.py`)
 | Net group / path | Current | 1x 2 oz | F+B ea | Vias |
 |---|---:|---:|---:|---:|
 | `2S_BATT/FUSED/PROTECTED` | 25.0 A | 8.36 mm | 3.21 mm | 25 |
-| `GND` | 25.0 A | 8.36 mm | 3.21 mm | 25; `GND_PLANE_AMPS = 50.0 A est.` on In1.Cu |
+| `GND` | 25.0 A | 8.36 mm | 3.21 mm | 25 (`In1.Cu` 0.5 oz plane max 18.87 A unbroken; NOT credited for 25 A return) |
 | `2S_SERVO` | 20.0 A | 6.14 mm | 2.36 mm | 20 |
 | `5V_SBC` path | 7.0 A | 1.44 mm | 0.56 mm | 7 |
 | `5V_ANTENNA_BEC` path | 3.0 A | 0.45 mm | 0.17 mm | 3 |
 
-The via count is current divided by `VIA_AMPS`; verify plane necks and actual geometry in KiCad.
+The via count is current divided by `VIA_AMPS`; `2 oz` outer `F.Cu`/`B.Cu` copper carries the `25.0 A` GND trunk (do not rely on the `0.5 oz` `In1.Cu` inner plane alone).
 
 ## Slice 8b/8c placement and routing roadmap
 
 1. **D1 — `holdup_caps_7x1000uF` zone.** Its 44 × 21 mm footprint zone cannot contain seven `CP_Elec_10x10.5` parts with 13.3 × 11.0 mm courtyards. One ODM-clean physical layout is a 5 + 2 arrangement: five at 90° in x=[2.5..57.5], y=[58.3..71.6], then two at 0°/180° in x=[20.0..46.8], y=[71.8..82.8] (clearing ODM meshes by +0.80 mm / +2.69 mm and M2.5 holes by 7.70 mm). However, its lower row (`y >= 71.8 mm`) overlaps the current `j_batt_xt60` and `f_main_clip` zones (`y >= 79.6 mm`), so adopting it in Slice 8b requires relocating `J_BATT`/`F_MAIN` and updating `CARRIER_ZONES` in `cad/params.py`.
-2. **D2 — board area.** 72 non-zoned parts need `~1867 mm² est.` versus `~1746 mm² est.` free top-side area. Decide which parts move to the back or whether the bay grows.
+2. **D2 — board area, Pico stand-off & zone overhang.** 72 non-zoned parts need `~1867 mm² est.` versus `~1746 mm² est.` free top-side area (decide bottom-side parts or bay growth), plus resolve `U_PICO2` stand-off height (`8.0 mm est.` headroom vs 0603 passives under the module) and courtyard overhang outside current CAD zones (`F_MAIN` `2.01 mm`, `U_PICO2` USB end `1.55 mm`, `K_ESTOP` `0.55 mm`).
 3. **D3 — connector depth.** Resolve torso-wall clearances for `J_USB`, `J_STS_*`, and `J_SBC_PWR` against connector mating and cable envelopes.
-4. **D4 — routing as data and strict completeness.** `scripts/electronics_check.py` checks generated PCB staleness and `completeness()`. In Slice 8a, unplaced/unrouted findings warn; when Slice 8b routes all 84 parts, incompleteness becomes a hard failure.
-5. **D5 — KiCad 8 fabrication handoff.** Refill `In1.Cu` GND and thermal reliefs, run `kicad-cli pcb drc --severity-all`, export Gerber and Excellon drill files using `pcb_check.kicad_cli_gerbers`, and verify CPL auxiliary origin and orientation in JLCPCB preview.
+4. **D4 — routing as data, zone refill & strict completeness.** Slice 8a always generates an unfilled scaffold (and `kicad-cli` would flag expected unplaced/unrouted items until Slice 8b completes), so `ORDER-CHECK READY` requires a KiCad-refilled routed board workflow in Slice 8b where `scripts/electronics_check.py` accepts routed/refilled tracks/zones and treats `unplaced`/`unrouted`/`unfilled` as hard failures.
+5. **D5 — KiCad 8 fabrication handoff.** Refill `In1.Cu` GND and thermal reliefs (`min_thickness 0.2 mm`), run `kicad-cli pcb drc --severity-all`, add silkscreen polarity markings (diode cathode bars, capacitor `+`), export Gerber and Excellon drill files via `pcb_check.kicad_cli_gerbers`, and verify CPL auxiliary origin and orientation in JLCPCB preview.
 
 ## Pre-fabrication engineering verification gate
 
 These `est.` items are unmeasured or provisional and must be checked against vendor datasheets before fabrication:
 
 - `HF161F/05-HT` PCB drill and pad drawing.
+- `J_BATT` (`AMASS_XT60-M`): `8.1 mm est.` body / `0.1 mm` courtyard margin at `y = 83.60 mm` and pad-1 positive orientation against the chamfered negative housing.
 - `TPS54620RGYR`: `RGY0014B` pad and thermal-via pattern; TI WEBENCH stability; `L_SBC = 3.3 uH`; `R_SBC_EN` (10 kΩ) / `R_SBC_EN_B` (4.7 kΩ) divider keeps EN ≤ 2.69 V and below the 6 V absolute maximum.
 - `SY8113BADC`: `R_ANT_EN` (10 kΩ) / `R_ANT_EN_B` (10 kΩ) divider keeps EN ≤ 4.20 V.
 - `CH343P` exposed pad size: 1.60 mm.
 - Provisional footprint heights (`est.`): `J_USB` 3.26 mm; `J_BATT` 16.5 mm; `F_MAIN` 13.9 mm; pin headers 8.5 mm; `J_SBC_PWR`, `J_STS_*`, `J_ESTOP` 7.0 mm; JST-PH 6.0 mm; `K_ESTOP` 23.3 mm; `U_PICO2` 8.0 mm zone headroom.
 - JLCPCB capability for 0.20 mm trace/space on 2 oz outer copper.
-- `J_BATT` (`AMASS_XT60-M`) pad-1 positive orientation against the chamfered negative housing.
 - Verify the stated holdup assumptions from `electronics/power_tree.py`: 1.5 ms target, 6.6 V start, 5.5 V end, 0.02 V ideal-diode drop and 5.37 V buck dropout are estimates.
 
 ## First-article bench bring-up
