@@ -30,7 +30,7 @@ STATIC_DATE = "2026-01-01"
 PCB_NAME = "duck_carrier.kicad_pcb"
 PRO_NAME = "duck_carrier.kicad_pro"
 
-# Slice 2a verified placement for zoned single-part refs: ref -> (x_mm, y_mm, rot_deg).
+# Slice 8a verified placement for zoned single-part refs: ref -> (x_mm, y_mm, rot_deg).
 PLACEMENT: dict[str, tuple[float, float, int]] = {
     "K_ESTOP": (2.70, 3.00, 0),
     "U_PICO2": (9.37, 52.89, 90),

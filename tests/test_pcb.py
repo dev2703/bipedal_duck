@@ -79,10 +79,16 @@ def _write(tmp_path: Path, text: str) -> Path:
     return path
 
 
-def _append(tmp_path: Path, *nodes: str) -> Path:
-    body = BASE.rstrip()
+def _append_text(path: Path, text: str, *nodes: str) -> Path:
+    body = text.rstrip()
     assert body.endswith(")")
-    return _write(tmp_path, body[:-1] + "\n".join(nodes) + "\n)\n")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(body[:-1] + "\n".join(nodes) + "\n)\n", encoding="utf-8")
+    return path
+
+
+def _append(tmp_path: Path, *nodes: str) -> Path:
+    return _append_text(tmp_path / "board.kicad_pcb", BASE, *nodes)
 
 
 def _replace(tmp_path: Path, old: str, new: str) -> Path:
@@ -209,15 +215,19 @@ def test_pico_rotation_pin(tmp_path: Path) -> None:
         assert tuple(v / pcb_check._MM for v in oracle[number]) == pytest.approx(want, abs=1e-9)
 
 
-def test_committed_board_drc_and_completeness() -> None:
+def test_committed_board_drc_and_completeness(tmp_path: Path) -> None:
     assert pcb_check.drc(COMMITTED) == []
     found = pcb_check.completeness(COMMITTED)
     unplaced = {v.where for v in found if v.rule == "unplaced"}
     assert unplaced == set(spec.BOARD_PARTS) - set(pcb_gen.PLACEMENT) and len(unplaced) == 79
     # No GND entry: the In1.Cu plane joins K_ESTOP, J_BATT, U_PICO2 and U_BNO085 GND pads.
     assert sorted(v.where for v in found if v.rule == "unrouted") == sorted(UNROUTED)
-    assert {v.rule for v in found} == {"unplaced", "unrouted"}
+    assert {v.rule for v in found} == {"unplaced", "unrouted", "unfilled"}
     assert any("U_PICO2.36@(19.53, 35.11)" in v.msg for v in found)  # oracle rotation
+    poly = "(polygon (pts (xy 0.5 0.5) (xy 59.5 0.5) (xy 59.5 87.5) (xy 0.5 87.5)))"
+    fill = '(filled_polygon (layer "In1.Cu") (pts (xy 0.5 0.5) (xy 59.5 0.5) (xy 59.5 87.5)))'
+    filled = _replace(tmp_path, poly, f"{poly}\n    {fill}")
+    assert [v for v in pcb_check.completeness(filled) if v.rule == "unfilled"] == []
 
 
 def _cpl(path: Path) -> list[list[str]]:
@@ -477,21 +487,54 @@ def test_kicad_pro_rules_match_checker() -> None:
     assert rules["min_clearance"] == pcb_check.CLEARANCE_MM
     assert rules["min_copper_edge_clearance"] == pcb_check.EDGE_CLEARANCE_MM
     assert rules["min_hole_to_hole"] == pcb_check.HOLE_TO_HOLE_MM
-    assert rules["min_hole_clearance"] >= pcb_check.CLEARANCE_MM
+    assert rules["min_hole_clearance"] == pcb_check.HOLE_CLEARANCE_MM
     assert rules["min_through_hole_annular_width"] == pcb_check.MIN_ANNULAR_MM
     assert rules["min_track_width"] == pcb_check.MIN_TRACK_MM
     assert rules["min_via_diameter"] == pcb_check.MIN_VIA_DIA_MM
     assert rules["min_via_drill"] == pcb_check.MIN_VIA_DRILL_MM
+    under_1_5 = {fp.name for fp in FOOTPRINTS.values() if fp.height_mm <= 1.5}
+    assert under_1_5 == pcb_check.UNDER_MODULE_OK
+
+
+def test_clearance_rule_enforces_npth_hole_clearance(tmp_path: Path) -> None:
+    npth = (
+        '(pad "" np_thru_hole circle (at 0 0) (size 2.0 2.0) '
+        '(drill 2.0) (layers "*.Cu" "*.Mask"))'
+    )
+    # Edge of drill is x=21.0; a 0.2 mm track at x=21.32 leaves 0.22 mm (< 0.25 mm).
+    base = [_fp("R1_SDA", 20.0, 28.0, npth)]
+    ok = _append(tmp_path, *base, _seg((21.35, 27), (21.35, 29), "I2C_SDA"))
+    assert _where(ok, "clearance") == set()
+    close = _append(tmp_path, *base, _seg((21.32, 27), (21.32, 29), "I2C_SDA"))
+    assert _where(close, "clearance") == {
+        "track I2C_SDA (21.32, 27)-(21.32, 29) / R1_SDA.@(20, 28)"
+    }
 
 
 def test_ampacity_uses_gnd_plane(tmp_path: Path) -> None:
-    stub = _append(tmp_path, _seg((22, 40), (23, 40), "GND", w=0.2))
-    assert pcb_check.drc(stub) == []
-    shrunk_text = BASE.replace("(xy 59.5 87.5) (xy 0.5 87.5)", "(xy 59.5 75) (xy 0.5 75)")
-    seg = _seg((21.95, 83.6), (14.45, 52.89), "GND", w=0.2)
-    neck = _write(tmp_path, shrunk_text[:-2] + seg + "\n)\n")
-    found = _drc(neck, "ampacity")
-    assert len(found) == 1 and found[0].where == "GND" and "needs 25 A" in found[0].msg
+    assert pcb_check.drc(COMMITTED) == []
+    # Shrunk plane isolates J_BATT.2 even with zero GND tracks on the board.
+    shrunk = _replace(tmp_path, "(xy 59.5 87.5) (xy 0.5 87.5)", "(xy 59.5 75) (xy 0.5 75)")
+    assert [(v.where, v.msg) for v in _drc(shrunk, "ampacity")] == [
+        ("GND", "carries 0.00 A, needs 0.5 A")
+    ]
+    # Placing 7 A U_SBC_BUCK at (24, 26): 1 GND via fails ampacity; 7 stitched vias pass.
+    buck = _placed(tmp_path / "buck", U_SBC_BUCK=(24.0, 26.0, 0))
+    buck_text = buck.read_text(encoding="utf-8")
+    one_via = _append_text(tmp_path / "one.kicad_pcb", buck_text, _via(24.0, 26.0, "GND"))
+    assert [(v.where, v.msg) for v in _drc(one_via, "ampacity")] == [
+        ("GND", "carries 1.00 A, needs 7 A")
+    ]
+    seven_vias = _append_text(
+        tmp_path / "seven" / "board.kicad_pcb",
+        buck_text,
+        *(_via(x, y, "GND") for x, y in ((23.6, 25.6), (24.4, 25.6), (23.6, 26.4), (24.4, 26.4))),
+        _seg((24.0, 26.0), (24.0, 30.2), "GND", w=0.5),
+        _seg((24.0, 30.2), (22.8, 30.2), "GND", w=0.8),
+        _seg((24.0, 30.2), (25.2, 30.2), "GND", w=0.8),
+        *(_via(x, 30.2, "GND") for x in (22.8, 24.0, 25.2)),
+    )
+    assert pcb_check.drc(seven_vias) == []
 
 
 def test_edge_rule_checks_npth_holes(tmp_path: Path) -> None:

@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Electronics suite: S-expressions, spec, power tree, KiCad/JLCPCB outputs, ERC, SysID, CLI."""
 
 import csv
@@ -1256,7 +1257,7 @@ def test_electronics_check_cli_passes() -> None:
     assert "[warn - NOT ORDERABLE] pcba (pcb_gen/drc/svg/cpl)" in out
     assert "ipc net group" in out
     assert re.search(
-        r"^pcba: DRC 0 violation\(s\) \| completeness 79 unplaced, 5 unrouted \| "
+        r"^pcba: DRC 0 violation\(s\) \| completeness 79 unplaced, 5 unrouted, 1 unfilled \| "
         r"kicad-cli (skipped|ok)",
         out,
         re.M,
@@ -1278,9 +1279,10 @@ def test_electronics_check_pcba_reports_drc_violation(monkeypatch: pytest.Monkey
         "drc",
         lambda _p: [spec.Violation("clearance", "X/Y", "synthetic DRC bug")],
     )
-    found, rows = electronics_check.check_pcba()
-    assert ("clearance", "X/Y") in _rules(found)
-    assert any("pcba: DRC 1 violation(s)" in r and "NOT ORDERABLE" in r for r in rows)
+    report = electronics_check.check_pcba()
+    assert not report.orderable
+    assert ("clearance", "X/Y") in _rules(report.violations)
+    assert any("pcba: DRC 1 violation(s)" in r and "NOT ORDERABLE" in r for r in report.rows)
 
 
 def test_electronics_check_fails_loudly_on_bad_rail(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Slice 4 electronics + Pico 2 firmware gate: exits 0 iff there are zero violations.
+"""Slice 4/8 electronics, PCBA DRC & Pico 2 firmware gate: exits 0 iff zero violations.
 
 Checks, in order:
   1. ``firmware.pico2.pins.PICO_PINS`` == ``electronics.spec.PICO_PINS`` (every field).
@@ -8,12 +8,16 @@ Checks, in order:
      (behaviour scenarios live in ``tests/test_pico2.py``).
   4. Per SKU: ``power_tree.validate``/``budget``, ``kicad_gen.generate`` + ``erc`` (+ kicad-cli
      ERC when installed), then a per-rail margin table.
+  5. PCBA (`check_pcba`): ``pcb_gen.generate`` + ``pcb_check.render_svg``, staleness, independent
+     DRC + completeness (`unplaced`, `unrouted`, `unfilled`), optional ``kicad-cli pcb drc``,
+     IPC-2221 table, and loud ``NOT ORDERABLE`` status while any check remains open.
 """
 
 import argparse
 import ast
 import tempfile
 from pathlib import Path
+from typing import NamedTuple
 
 from electronics import kicad_gen, pcb_check, pcb_gen, power_tree, spec
 from electronics.spec import Violation
@@ -118,7 +122,15 @@ def check_electronics(skus: tuple[str, ...]) -> tuple[list[Violation], list[str]
     return out, rows
 
 
-def check_pcba() -> tuple[list[Violation], list[str]]:
+class PcbaReport(NamedTuple):
+    """Structured PCBA check output separating hard violations from order-readiness state."""
+
+    violations: list[Violation]
+    orderable: bool
+    rows: list[str]
+
+
+def check_pcba() -> PcbaReport:
     """Regenerate carrier PCB + SVG into temp, check staleness/DRC/completeness and IPC table."""
     with tempfile.TemporaryDirectory(prefix="pcba_check_") as tmp:
         tmp_dir = Path(tmp)
@@ -129,6 +141,7 @@ def check_pcba() -> tuple[list[Violation], list[str]]:
         comp = pcb_check.completeness(files["pcb"])
         cli = pcb_check.kicad_cli_drc(files["pcb"])
     viols = stale + drc_viols + list(cli or [])
+    orderable = cli is not None and not comp and not viols
 
     ipc_hdr = f"{'ipc net group':23s} {'I (A)':>6s} {'1x 2oz':>8s} {'F+B ea':>8s} {'vias':>5s}"
     rows = [ipc_hdr, "-" * len(ipc_hdr)]
@@ -136,17 +149,20 @@ def check_pcba() -> tuple[list[Violation], list[str]]:
         rows.append(f"{net:23s} {amps:6.1f} {single_mm:7.2f}  {twin_mm:7.2f}  {vias:5d}")
     n_unplaced = sum(v.rule == "unplaced" for v in comp)
     n_unrouted = sum(v.rule == "unrouted" for v in comp)
+    n_unfilled = sum(v.rule == "unfilled" for v in comp)
     cli_state = "skipped" if cli is None else "ok" if not cli else "FAIL"
+    stale_note = f"stale {len(stale)} | " if stale else ""
     order_note = (
-        " — NOT ORDERABLE (complete placement/routing + KiCad 8 zone refill/DRC/Gerbers first)"
-        if cli is None or comp or viols
-        else " | ORDER-CHECK READY"
+        " | ORDER-CHECK READY"
+        if orderable
+        else " — NOT ORDERABLE (complete placement/routing + KiCad 8 zone refill/DRC/Gerbers first)"
     )
     rows.append(
-        f"pcba: DRC {len(viols)} violation(s) | completeness {n_unplaced} unplaced, "
-        f"{n_unrouted} unrouted | kicad-cli {cli_state}{order_note}"
+        f"pcba: {stale_note}DRC {len(drc_viols) + len(cli or ())} violation(s) | "
+        f"completeness {n_unplaced} unplaced, {n_unrouted} unrouted, {n_unfilled} unfilled | "
+        f"kicad-cli {cli_state}{order_note}"
     )
-    return viols, rows
+    return PcbaReport(viols, orderable, rows)
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -163,16 +179,11 @@ def main(argv: list[str] | None = None) -> int:
     print(f"[{'ok' if not found else 'FAIL'}] electronics (validate/budget/generate/erc)")
     violations.extend(found)
 
-    pcb_found, pcb_rows = check_pcba()
-    if pcb_found:
-        pcb_tag = "FAIL"
-    elif any("NOT ORDERABLE" in r for r in pcb_rows):
-        pcb_tag = "warn - NOT ORDERABLE"
-    else:
-        pcb_tag = "ok"
+    pcb = check_pcba()
+    pcb_tag = "FAIL" if pcb.violations else "ok" if pcb.orderable else "warn - NOT ORDERABLE"
     print(f"[{pcb_tag}] pcba (pcb_gen/drc/svg/cpl)")
-    violations.extend(pcb_found)
-    print("", *rows, "", *pcb_rows, "", sep="\n")
+    violations.extend(pcb.violations)
+    print("", *rows, "", *pcb.rows, "", sep="\n")
 
     for v in violations:
         print(f"VIOLATION [{v.rule}] {v.where}: {v.msg}")

@@ -36,6 +36,7 @@ from .sexpr import SexprTree, find_child, find_children, parse_sexpr
 from .spec import BOARD_NETS, BOARD_PARTS, PAD_NETS, RAILS, SKUS, Violation
 
 CLEARANCE_MM = 0.20
+HOLE_CLEARANCE_MM = 0.25
 MIN_TRACK_MM = 0.20
 MIN_VIA_DRILL_MM = 0.30
 MIN_VIA_DIA_MM = 0.60
@@ -46,7 +47,7 @@ HOLE_KEEPOUT_R_MM = STANDOFF_OD_MM / 2.0
 IPC_DT_C = 20.0
 IPC_K_OUTER = 0.048
 IPC_K_INNER = 0.024
-VIA_AMPS = 1.0
+VIA_AMPS = 1.0  # est.: 0.3 mm drill current rating
 GND_PLANE_AMPS = 50.0  # est.: continuous 0.5 oz In1.Cu plane; verify plane necks in KiCad 8
 CU_THICKNESS_MM = {"F.Cu": 0.070, "In1.Cu": 0.0175, "In2.Cu": 0.0175, "B.Cu": 0.070}
 MOUNT_REFS = ("H1", "H2", "H3", "H4")  # H<i> sits at CARRIER_PCB_HOLES_MM[i - 1].
@@ -84,10 +85,12 @@ POWER_PATHS: tuple[tuple[str, tuple[str, ...], tuple[str, ...], str], ...] = tup
         ("2S_SBC_FUSED", "F_SBC.2", "Q_OR.1 Q_OR.2 Q_OR.3", "5V_SBC"),
         ("2S_SBC_HOLDUP", "Q_OR.5", "U_SBC_BUCK.4 U_SBC_BUCK.5 U_SBC_BUCK.6", "5V_SBC"),
         ("5V_SBC", "L_SBC.2", "J_SBC_PWR.1 J_SBC_PWR.2", "5V_SBC"),
+        ("GND", "J_BATT.2", "J_STS_L.1 J_STS_R.1 J_STS_H.1", "2S_SERVO"),
+        ("GND", "J_BATT.2", "U_SBC_BUCK.2 U_SBC_BUCK.3 U_SBC_BUCK.15", "5V_SBC"),
+        ("GND", "J_BATT.2", "J_SBC_PWR.3 J_SBC_PWR.4", "5V_SBC"),
         ("GND", "J_BATT.2",
-         "K_ESTOP.A2 J_STS_L.1 J_STS_R.1 J_STS_H.1 U_SBC_BUCK.2 U_SBC_BUCK.3 U_SBC_BUCK.15 "
-         "U_PICO2.3 U_PICO2.8 U_PICO2.13 U_PICO2.18 U_PICO2.23 U_PICO2.28 U_PICO2.33 "
-         "U_PICO2.38 J_SBC_PWR.3 J_SBC_PWR.4", "2S_BATT"),
+         "K_ESTOP.A2 U_PICO2.3 U_PICO2.8 U_PICO2.13 U_PICO2.18 U_PICO2.23 U_PICO2.28 "
+         "U_PICO2.33 U_PICO2.38", "3V3_PICO"),
     )
 )
 
@@ -344,6 +347,7 @@ class Board(NamedTuple):
     tracks: tuple[Track, ...]
     vias: tuple[Via, ...]
     zones: tuple[tuple[str, str, tuple[Point, ...]], ...]  # (layer, net, polygon)
+    gnd_zone_filled: bool
     stray: tuple[str, ...]  # copper this checker cannot model
 
     def pads(self) -> list[Pad]:
@@ -460,11 +464,21 @@ def _load(path: str | Path) -> Board:
     stackup = {
         str(e[1]): float(_value(e, "thickness", "0")) for e in find_children(stack, "layer")
     }
+    zone_rows = [(_value(z, "layer"), net_of(z, "zone"), z) for z in find_children(root, "zone")]
     zones = tuple(
-        (_value(z, "layer"), net_of(z, "zone"),
-         tuple((_u(p[1]), _u(p[2]))
-               for p in find_children(find_child(find_child(z, "polygon"), "pts"), "xy")))
-        for z in find_children(root, "zone")
+        (
+            layer,
+            net,
+            tuple(
+                (_u(p[1]), _u(p[2]))
+                for p in find_children(find_child(find_child(z, "polygon"), "pts"), "xy")
+            ),
+        )
+        for layer, net, z in zone_rows
+    )
+    gnd_zones = [z for layer, net, z in zone_rows if layer == "In1.Cu" and net == "GND"]
+    gnd_zone_filled = bool(gnd_zones) and all(
+        bool(find_children(z, "filled_polygon")) for z in gnd_zones
     )
     footprints = find_children(root, "footprint")
     parts = tuple(_load_part(f) for f in footprints)
@@ -481,7 +495,7 @@ def _load(path: str | Path) -> Board:
         or (str(c[0]).startswith("fp_") and _value(c, "layer") == "Edge.Cuts")
     )
     return Board(root, copper, stackup, tuple(_edge_cuts(root)), nets, tuple(net_refs), parts,
-                 tracks, vias, zones, stray)
+                 tracks, vias, zones, gnd_zone_filled, stray)
 
 
 # -- DRC rules -----------------------------------------------------------------------------
@@ -653,20 +667,24 @@ def _rule_zone(board: Board) -> Iterator[Violation]:
 
 
 def _rule_clearance(board: Board) -> Iterator[Violation]:
-    items = _copper(board) + [
-        (p.hole, _CU, "", p.label)
-        for p in board.pads() if p.kind == "np_thru_hole" and p.hole is not None
-    ]
+    copper = _copper(board)
     seen: set[tuple[int, int]] = set()
     for layer in _CU:
-        on_layer = [i for i, item in enumerate(items) if layer in item[1]]
-        for a, b in _close_pairs([items[i][0] for i in on_layer], _u(CLEARANCE_MM)):
+        on_layer = [i for i, item in enumerate(copper) if layer in item[1]]
+        for a, b in _close_pairs([copper[i][0] for i in on_layer], _u(CLEARANCE_MM)):
             pair = (on_layer[a], on_layer[b])
-            (_, _, net_a, label_a), (_, _, net_b, label_b) = items[pair[0]], items[pair[1]]
+            (_, _, net_a, label_a), (_, _, net_b, label_b) = copper[pair[0]], copper[pair[1]]
             if pair not in seen and (net_a != net_b or not net_a):
                 seen.add(pair)
                 yield Violation("clearance", f"{label_a} / {label_b}",
                                 f"closer than {CLEARANCE_MM} mm on {layer}")
+    hole_gap = _u(HOLE_CLEARANCE_MM)
+    for pad in board.pads():
+        if pad.kind == "np_thru_hole" and pad.hole is not None:
+            for shape, _, _, label in copper:
+                if _closer(shape, pad.hole, hole_gap):
+                    yield Violation("clearance", f"{label} / {pad.label}",
+                                    f"closer than {HOLE_CLEARANCE_MM} mm to NPTH")
 
 
 def _extremes(s: Shape) -> list[tuple[Point, int]]:
@@ -841,21 +859,23 @@ def _rule_ampacity(board: Board) -> Iterator[Violation]:
     index: dict[str, list[Node]] = defaultdict(list)
     for i, pad in enumerate(board.pads()):
         index[f"{pad.ref}.{pad.number}"].append(("pad", i))
-    plane_edges: list[tuple[Node, Node, float]] | None = None
+    plane_on = _plane(board)[0]
+    has_gnd_copper = bool(plane_on) or any(
+        x.net == "GND" for x in (*board.tracks, *board.vias)
+    )
     for net, sources, sinks, rail in POWER_PATHS:
-        if not any(t.net == net for t in board.tracks):
-            continue  # unrouted nets are completeness() findings
-        edges = _graph(board, net)
+        src_nodes = [n for s in sources for n in index[s]]
+        sink_nodes = [n for s in sinks for n in index[s]]
         if net == "GND":
-            if plane_edges is None:
-                plane_edges = [(u, ("plane",), GND_PLANE_AMPS) for u, _ in _plane(board)[0]]
-            edges = edges + plane_edges
+            if not src_nodes or not sink_nodes or not has_gnd_copper:
+                continue
+            edges = _graph(board, net) + [(u, ("plane",), GND_PLANE_AMPS) for u in plane_on]
+        else:
+            if not any(t.net == net for t in board.tracks):
+                continue  # unrouted nets are completeness() findings
+            edges = _graph(board, net)
         need = _max_fuse(rail)
-        flow = _max_flow(
-            edges,
-            [n for s in sources for n in index[s]],
-            [n for s in sinks for n in index[s]],
-        )
+        flow = _max_flow(edges, src_nodes, sink_nodes)
         if flow < need - 1e-6:
             yield Violation("ampacity", net, f"carries {flow:.2f} A, needs {need:g} A")
 
@@ -869,7 +889,7 @@ def _is_bend(a: Track, b: Track) -> bool:
 
 def _rule_ampacity_stack(board: Board) -> Iterator[Violation]:
     """Stacked narrow copper over-credits IPC current, so power tracks must stay apart."""
-    for net, *_ in POWER_PATHS:
+    for net in dict.fromkeys(p[0] for p in POWER_PATHS):
         for layer in _CU:
             tracks = [t for t in board.tracks if t.net == net and t.layer == layer]
             for a, b in _close_pairs([t.shape for t in tracks], _u(CLEARANCE_MM)):
@@ -909,11 +929,11 @@ def _plane_cells(shape: Shape, grow: int, step: int, size: Point) -> Iterator[Po
             yield (i, j)
 
 
-def _plane(board: Board) -> tuple[list[tuple[Node, str]], list[int]]:
+def _plane(board: Board) -> tuple[list[Node], list[int]]:
     """Flood the In1.Cu GND zone on a 0.1 mm raster.
 
-    Returns ``(node, label)`` for every GND barrel on the main island, plus the pad indices
-    and via count stranded off it (as ``off``: pad index, or -1 - via index).
+    Returns ``(nodes, off)`` with every GND barrel node on the main island plus pad indices
+    (or ``-1 - via_index``) stranded off it.
     """
     polygons = [poly for layer, net, poly in board.zones if layer == "In1.Cu" and net == "GND"]
     if not polygons:
@@ -932,11 +952,15 @@ def _plane(board: Board) -> tuple[list[tuple[Node, str]], list[int]]:
             for x0, x1 in zip(xs[::2], xs[1::2], strict=True):
                 first = math.ceil((x0 - step // 2) / step)
                 free.update((i, j) for i in range(first, int((x1 - step // 2) // step) + 1))
-    blockers = [p.shape for p in board.pads() if "In1.Cu" in p.layers and p.net != "GND"]
-    blockers += [p.hole for p in board.pads() if p.kind == "np_thru_hole" and p.hole is not None]
-    blockers += [v.shape for v in board.vias if v.net != "GND"]
-    for shape in blockers:
-        free.difference_update(_plane_cells(shape, _u(CLEARANCE_MM), step, size))
+    cu_gap = _u(CLEARANCE_MM)
+    hole_gap = _u(HOLE_CLEARANCE_MM)
+    for shape in [p.shape for p in board.pads() if "In1.Cu" in p.layers and p.net != "GND"] + [
+        v.shape for v in board.vias if v.net != "GND"
+    ]:
+        free.difference_update(_plane_cells(shape, cu_gap, step, size))
+    for pad in board.pads():
+        if pad.kind == "np_thru_hole" and pad.hole is not None:
+            free.difference_update(_plane_cells(pad.hole, hole_gap, step, size))
 
     island: dict[Point, int] = {}
     for start in sorted(free):
@@ -961,7 +985,7 @@ def _plane(board: Board) -> tuple[list[tuple[Node, str]], list[int]]:
     ]
     counts = Counter(label for _, _, labels in touched for label in labels)
     main = max(counts, key=counts.__getitem__, default=None)
-    on = [(node, "plane") for _, node, labels in touched if main in labels]
+    on = [node for _, node, labels in touched if main in labels]
     return on, [key for key, _, labels in touched if main not in labels]
 
 
@@ -972,7 +996,7 @@ def _root(parent: dict[Node, Node], node: Node) -> Node:
 
 
 def completeness(pcb_path: str | Path) -> list[Violation]:
-    """Report unplaced ``BOARD_PARTS`` refs and nets whose pads are not all connected."""
+    """Report unplaced ``BOARD_PARTS``, unrouted nets, and unfilled ``In1.Cu`` GND zone."""
     path = Path(pcb_path)
     try:
         board = _load(path)
@@ -981,6 +1005,10 @@ def completeness(pcb_path: str | Path) -> list[Violation]:
     placed = {p.ref for p in board.parts}
     found = [Violation("unplaced", ref, f"{part.footprint} is not on the board")
              for ref, part in BOARD_PARTS.items() if ref not in placed]
+    if not board.gnd_zone_filled:
+        found.append(
+            Violation("unfilled", "In1.Cu", "GND zone has no filled_polygon (refill in KiCad 8)")
+        )
     pads = board.pads()
     nets: dict[str, list[int]] = defaultdict(list)
     for i, pad in enumerate(pads):
@@ -990,11 +1018,12 @@ def completeness(pcb_path: str | Path) -> list[Violation]:
     for key in stranded:
         label = pads[key].label if key >= 0 else board.vias[-1 - key].label
         found.append(Violation("unrouted", "GND", f"{label} is off the main In1.Cu plane island"))
+    plane_links = [(node, ("plane",)) for node in plane]
     for net, members in sorted(nets.items()):
         if len(members) < 2:
             continue
         parent: dict[Node, Node] = {}
-        links = [(u, v) for u, v, _ in _graph(board, net)] + (plane if net == "GND" else [])
+        links = [(u, v) for u, v, _ in _graph(board, net)] + (plane_links if net == "GND" else [])
         for u, v in links:
             parent[_root(parent, u)] = _root(parent, v)
         islands = Counter(_root(parent, ("pad", i)) for i in members)
@@ -1127,7 +1156,7 @@ def kicad_cli_drc(pcb_path: str | Path) -> list[Violation] | None:
         return None
     with tempfile.TemporaryDirectory() as tmp:
         report = Path(tmp) / "drc.json"
-        cmd = [cli, "pcb", "drc", "--format", "json", "--severity-error",
+        cmd = [cli, "pcb", "drc", "--format", "json", "--severity-all",
                "--output", str(report), str(pcb_path)]
         proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
         if not report.exists():

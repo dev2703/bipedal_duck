@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: CC-BY-4.0 -->
 # Carrier PCB assembly
 
-> **NOT ORDERABLE YET (Slice 8a scaffold).** The generated board has **5/84 zoned parts placed**, **79 unplaced**, **5 unrouted nets** (`2S_BATT`, `2S_FUSED`, `3V3_PICO`, `I2C_SCL`, `I2C_SDA`), and an **unfilled `In1.Cu` GND zone**. `kicad-cli` was not run locally. Fabrication requires Slice 8b/8c: placement and routing decisions D1–D5, KiCad 8 `In1.Cu` zone refill, native `kicad-cli pcb drc --severity-all`, Gerber/Excellon drill export, and JLCPCB 3D/CPL orientation inspection.
+> **NOT ORDERABLE YET (Slice 8a scaffold).** The generated board has **5 of 84 board parts placed (5/12 zoned)**, **79 unplaced**, **5 unrouted nets** (`2S_BATT`, `2S_FUSED`, `3V3_PICO`, `I2C_SCL`, `I2C_SDA`), and an **unfilled `In1.Cu` GND zone**. `kicad-cli` was not run locally. Fabrication requires Slice 8b/8c: placement and routing decisions D1–D5, KiCad 8 `In1.Cu` zone refill, native `kicad-cli pcb drc --severity-all`, Gerber/Excellon drill export, and JLCPCB 3D/CPL orientation inspection.
 
 ## Board and stackup
 
@@ -18,7 +18,7 @@ Both Base (Pi Zero 2W) and Edge (Pi 5) share the same carrier PCB and populate t
 
 JLCPCB assembly is top-side SMT only, using `jlcpcb_bom_base.csv` / `jlcpcb_bom_edge.csv` and matching `jlcpcb_cpl_base.csv` / `jlcpcb_cpl_edge.csv`. The CPL files currently contain headers only: zero SMT parts are placed in Slice 8a.
 
-Hand-solder or install as kit/harness parts: `J_BATT` XT60, `K_ESTOP` `HF161F/05-HT`, `F_MAIN` ATO clip, `U_PICO2` headers/module, `U_BNO085` header/module, `J_STS_*` JST-XH, keyed 4P `J_ESTOP`, Micro-Fit 4P `J_SBC_PWR`, JST-PH `J_SBC_UART` and `J_FOOT_*`. Check `electronics/spec.py` `BOARD_PARTS` for the complete assembly class and refdes list.
+Hand-solder or install as kit/harness parts: `J_BATT` XT60, `K_ESTOP` `HF161F/05-HT`, `F_MAIN` mini (ATM) blade fuse holder (`Fuseholder_Blade_Mini_Keystone_3568`), `U_PICO2` headers/module, `U_BNO085` header/module, `J_STS_*` JST-XH, keyed 4P `J_ESTOP`, Micro-Fit 4P `J_SBC_PWR`, `J_ANT_L`/`J_ANT_R` headers, and JST-PH `J_SBC_UART` and `J_FOOT_*`. Check `electronics/spec.py` `BOARD_PARTS` for the complete assembly class and refdes list.
 
 ## Generated outputs (`electronics/kicad/`)
 
@@ -52,8 +52,8 @@ The via count is current divided by `VIA_AMPS`; verify plane necks and actual ge
 
 ## Slice 8b/8c placement and routing roadmap
 
-1. **D1 — `holdup_caps_7x1000uF` zone.** Its 44 × 21 mm footprint zone cannot contain seven `CP_Elec_10x10.5` parts with 13.3 × 11.0 mm courtyards. The ODM-clean candidate is a rotated 5 + 2 layout: five at 90° in x=[2.5..57.5], y=[58.3..71.6], then two at 90° in x=[20.0..46.8], y=[71.8..82.8]. The candidate clears ODM meshes by +0.80 mm / +2.69 mm and M2.5 holes by 7.70 mm; validate full courtyard and electrical clearances in the board.
-2. **D2 — board area.** 72 non-zoned parts need about 1867 mm² versus about 1746 mm² free top-side area. Decide which parts move to the back or whether the bay grows.
+1. **D1 — `holdup_caps_7x1000uF` zone.** Its 44 × 21 mm footprint zone cannot contain seven `CP_Elec_10x10.5` parts with 13.3 × 11.0 mm courtyards. One ODM-clean physical layout is a 5 + 2 arrangement: five at 90° in x=[2.5..57.5], y=[58.3..71.6], then two at 0°/180° in x=[20.0..46.8], y=[71.8..82.8] (clearing ODM meshes by +0.80 mm / +2.69 mm and M2.5 holes by 7.70 mm). However, its lower row (`y >= 71.8 mm`) overlaps the current `j_batt_xt60` and `f_main_clip` zones (`y >= 79.6 mm`), so adopting it in Slice 8b requires relocating `J_BATT`/`F_MAIN` and updating `CARRIER_ZONES` in `cad/params.py`.
+2. **D2 — board area.** 72 non-zoned parts need `~1867 mm² est.` versus `~1746 mm² est.` free top-side area. Decide which parts move to the back or whether the bay grows.
 3. **D3 — connector depth.** Resolve torso-wall clearances for `J_USB`, `J_STS_*`, and `J_SBC_PWR` against connector mating and cable envelopes.
 4. **D4 — routing as data and strict completeness.** `scripts/electronics_check.py` checks generated PCB staleness and `completeness()`. In Slice 8a, unplaced/unrouted findings warn; when Slice 8b routes all 84 parts, incompleteness becomes a hard failure.
 5. **D5 — KiCad 8 fabrication handoff.** Refill `In1.Cu` GND and thermal reliefs, run `kicad-cli pcb drc --severity-all`, export Gerber and Excellon drill files using `pcb_check.kicad_cli_gerbers`, and verify CPL auxiliary origin and orientation in JLCPCB preview.
@@ -66,7 +66,7 @@ These `est.` items are unmeasured or provisional and must be checked against ven
 - `TPS54620RGYR`: `RGY0014B` pad and thermal-via pattern; TI WEBENCH stability; `L_SBC = 3.3 uH`; `R_SBC_EN` (10 kΩ) / `R_SBC_EN_B` (4.7 kΩ) divider keeps EN ≤ 2.69 V and below the 6 V absolute maximum.
 - `SY8113BADC`: `R_ANT_EN` (10 kΩ) / `R_ANT_EN_B` (10 kΩ) divider keeps EN ≤ 4.20 V.
 - `CH343P` exposed pad size: 1.60 mm.
-- Provisional footprint heights: `J_USB` 3.26 mm; `J_BATT` 16.5 mm; pin headers 8.5 mm; JST-PH 6.0 mm; `K_ESTOP` 23.3 mm; `U_PICO2` 8.0 mm zone headroom.
+- Provisional footprint heights (`est.`): `J_USB` 3.26 mm; `J_BATT` 16.5 mm; `F_MAIN` 13.9 mm; pin headers 8.5 mm; `J_SBC_PWR`, `J_STS_*`, `J_ESTOP` 7.0 mm; JST-PH 6.0 mm; `K_ESTOP` 23.3 mm; `U_PICO2` 8.0 mm zone headroom.
 - JLCPCB capability for 0.20 mm trace/space on 2 oz outer copper.
 - `J_BATT` (`AMASS_XT60-M`) pad-1 positive orientation against the chamfered negative housing.
 - Verify the stated holdup assumptions from `electronics/power_tree.py`: 1.5 ms target, 6.6 V start, 5.5 V end, 0.02 V ideal-diode drop and 5.37 V buck dropout are estimates.
@@ -80,4 +80,4 @@ These `est.` items are unmeasured or provisional and must be checked against ven
 5. Verify `5V_SBC`, `5V_ANTENNA_BEC`, and `3V3_PICO` under dummy load.
 6. Check Pi 5 USB-C host operation with `dtoverlay=dwc2,dr_mode=host`.
 7. Run a 10-minute thermal soak at rated load.
-8. Run the 14-servo ping sweep and verify `bad_packets == 0` (no new `bad_packets` per `docs/BRINGUP.md`; `make commission`).
+8. Run the 14-servo ping sweep (`docs/WIRING.md` §8 T7) and verify `bad_packets == 0` (no new `bad_packets` per `docs/BRINGUP.md` §5.2).
