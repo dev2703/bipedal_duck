@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Slice 4 electronics + Pico 2 firmware gate: exits 0 iff there are zero violations.
 
 Checks, in order:
@@ -163,7 +164,13 @@ def main(argv: list[str] | None = None) -> int:
     violations.extend(found)
 
     pcb_found, pcb_rows = check_pcba()
-    print(f"[{'ok' if not pcb_found else 'FAIL'}] pcba (pcb_gen/drc/svg/cpl)")
+    if pcb_found:
+        pcb_tag = "FAIL"
+    elif any("NOT ORDERABLE" in r for r in pcb_rows):
+        pcb_tag = "warn - NOT ORDERABLE"
+    else:
+        pcb_tag = "ok"
+    print(f"[{pcb_tag}] pcba (pcb_gen/drc/svg/cpl)")
     violations.extend(pcb_found)
     print("", *rows, "", *pcb_rows, "", sep="\n")
 

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Independent pure-Python DRC, completeness check, IPC-2221 sizing and SVG for duck_carrier.
+"""Pure-Python DRC, completeness check, IPC-2221 sizing and SVG for duck_carrier (ADR-0001 Slice 8).
 
 This is the oracle for the generated ``.kicad_pcb``: it shares no code with the generator and
 owns every design rule (the file's ``(setup)`` rules are never read). Geometry is exact integer
@@ -47,6 +47,7 @@ IPC_DT_C = 20.0
 IPC_K_OUTER = 0.048
 IPC_K_INNER = 0.024
 VIA_AMPS = 1.0
+GND_PLANE_AMPS = 50.0  # est.: continuous 0.5 oz In1.Cu plane; verify plane necks in KiCad 8
 CU_THICKNESS_MM = {"F.Cu": 0.070, "In1.Cu": 0.0175, "In2.Cu": 0.0175, "B.Cu": 0.070}
 MOUNT_REFS = ("H1", "H2", "H3", "H4")  # H<i> sits at CARRIER_PCB_HOLES_MM[i - 1].
 BOARD_THICKNESS_MM = 1.6
@@ -94,6 +95,8 @@ if _bad := [p for net, a, b, _ in POWER_PATHS for p in (*a, *b) if PAD_NETS.get(
     raise ValueError(f"POWER_PATHS pads disagree with spec.PAD_NETS: {_bad}")
 if _bad := sorted(UNDER_MODULE_OK - {p.footprint for p in BOARD_PARTS.values()}):
     raise ValueError(f"UNDER_MODULE_OK names unknown footprints: {_bad}")
+if _bad := sorted((set(_TALL_ZONES) | set(_MODULE_ZONES)) - set(CARRIER_ZONES)):
+    raise ValueError(f"Zone keepout lists unknown CARRIER_ZONES: {_bad}")
 
 _CU = tuple(CU_THICKNESS_MM)
 _MM = 2_000_000  # internal units (half-nanometres) per mm
@@ -688,6 +691,12 @@ def _rule_edge(board: Board) -> Iterator[Violation]:
     for shape, _, _, label in _copper(board):
         if not all(_within_edge(p, r) for p, r in _extremes(shape)):
             yield Violation("edge", label, f"copper within {EDGE_CLEARANCE_MM} mm of the edge")
+    for pad in board.pads():
+        if pad.kind == "np_thru_hole" and pad.hole is not None:
+            if not all(_within_edge(p, r) for p, r in _extremes(pad.hole)):
+                yield Violation(
+                    "edge", pad.label, f"hole within {EDGE_CLEARANCE_MM} mm of the edge"
+                )
 
 
 def _rule_drill(board: Board) -> Iterator[Violation]:
@@ -832,13 +841,21 @@ def _rule_ampacity(board: Board) -> Iterator[Violation]:
     index: dict[str, list[Node]] = defaultdict(list)
     for i, pad in enumerate(board.pads()):
         index[f"{pad.ref}.{pad.number}"].append(("pad", i))
+    plane_edges: list[tuple[Node, Node, float]] | None = None
     for net, sources, sinks, rail in POWER_PATHS:
         if not any(t.net == net for t in board.tracks):
             continue  # unrouted nets are completeness() findings
+        edges = _graph(board, net)
+        if net == "GND":
+            if plane_edges is None:
+                plane_edges = [(u, ("plane",), GND_PLANE_AMPS) for u, _ in _plane(board)[0]]
+            edges = edges + plane_edges
         need = _max_fuse(rail)
-        flow = _max_flow(_graph(board, net),
-                         [n for s in sources for n in index[s]],
-                         [n for s in sinks for n in index[s]])
+        flow = _max_flow(
+            edges,
+            [n for s in sources for n in index[s]],
+            [n for s in sinks for n in index[s]],
+        )
         if flow < need - 1e-6:
             yield Violation("ampacity", net, f"carries {flow:.2f} A, needs {need:g} A")
 

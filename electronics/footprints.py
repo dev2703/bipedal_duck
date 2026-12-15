@@ -1,8 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Pure-data KiCad footprint geometry catalog for the duck carrier PCB (ADR-0001 Slice 2).
+"""Pure-data KiCad footprint geometry catalog for the duck carrier PCB (ADR-0001 Slice 8).
 
 All coordinates are local footprint mm with KiCad Y pointing down. Every pad is axis-aligned
-in its local frame. Numbers come from KiCad library definitions and IPC-7351B nominal tables,
+in its local frame. Clean-room nominal pad geometry derived from vendor datasheets and IPC-7351B,
 except ``Relay_THT:Relay_SPST_Hongfa_HF161F_30A`` and heights marked ``est.`` which must be
 verified against vendor drawings before fabrication.
 """
@@ -261,7 +261,7 @@ _ENTRIES: tuple[Footprint, ...] = (
         "Connector_USB:USB_C_Receptacle_HRO_TYPE-C-31-M-12",
         _usbc_pads(),
         (-5.32, -5.27, 5.32, 4.15),
-        3.26,
+        3.26,  # est.
     ),
     Footprint(
         "Connector_AMASS:AMASS_XT60-M_1x02_P7.20mm_Vertical",
@@ -270,7 +270,7 @@ _ENTRIES: tuple[Footprint, ...] = (
             Pad("2", "thru_hole", "circle", 7.2, 0.0, 6.0, 6.0, 4.5),
         ),
         (-4.65, -4.30, 11.85, 4.30),  # 8.1 mm XT60 body + 0.25 mm IPC courtyard margin (pads Ø6 mm)
-        16.5,
+        16.5,  # est.
     ),
     Footprint(
         "Fuse:Fuseholder_Blade_Mini_Keystone_3568",
@@ -321,13 +321,13 @@ _ENTRIES: tuple[Footprint, ...] = (
         "Connector_PinHeader_2.54mm:PinHeader_1x03_P2.54mm_Vertical",
         _tht_row(3, 2.54, 1.7, 1.7, 1.0, vertical=True, pad1_shape="rect"),
         (-1.80, -1.80, 1.80, 6.88),
-        8.5,
+        8.5,  # est.
     ),
     Footprint(
         "Connector_PinHeader_2.54mm:PinHeader_1x06_P2.54mm_Vertical",
         _tht_row(6, 2.54, 1.7, 1.7, 1.0, vertical=True, pad1_shape="rect"),
         (-1.80, -1.80, 1.80, 14.50),
-        8.5,
+        8.5,  # est.
     ),
     Footprint(
         "Module:RaspberryPi_Pico_Common_THT",

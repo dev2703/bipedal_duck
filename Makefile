@@ -61,8 +61,7 @@ cad: assets
 electronics:
 	uv run --locked python -m scripts.electronics_check
 
-pcba:
-	uv run --locked python -m scripts.electronics_check
+pcba: electronics
 
 head-act: assets
 	uv run --locked python -m scripts.head_act_lab

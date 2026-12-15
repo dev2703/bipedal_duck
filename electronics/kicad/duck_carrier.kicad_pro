@@ -15,7 +15,8 @@
       "rules": {
         "min_clearance": 0.2,
         "min_copper_edge_clearance": 0.5,
-        "min_hole_clearance": 0.5,
+        "min_hole_clearance": 0.25,
+        "min_hole_to_hole": 0.5,
         "min_through_hole_annular_width": 0.15,
         "min_track_width": 0.2,
         "min_via_diameter": 0.6,

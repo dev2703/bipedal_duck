@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Deterministic KiCad 8 PCB, project rules, and JLCPCB CPL generator (ADR-0001 Slice 2)."""
+"""Deterministic KiCad 8 PCB, project rules, and JLCPCB CPL generator (ADR-0001 Slice 8)."""
 
 from __future__ import annotations
 
@@ -124,7 +124,7 @@ def _setup_node() -> SexprTree:
 
 
 def _net_table() -> tuple[dict[str, int], list[SexprTree]]:
-    net_names = [net for net in spec.BOARD_NETS if not net.startswith("PWR_")]
+    net_names = list(spec.BOARD_NETS)
     net_ids = {name: idx for idx, name in enumerate(net_names, start=1)}
     nodes: list[SexprTree] = [["net", 0, _q("")]]
     nodes.extend(["net", idx, _q(name)] for name, idx in net_ids.items())
@@ -382,7 +382,8 @@ def _render_pro() -> str:
                 "rules": {
                     "min_clearance": 0.2,
                     "min_copper_edge_clearance": 0.5,
-                    "min_hole_clearance": 0.5,
+                    "min_hole_clearance": 0.25,
+                    "min_hole_to_hole": 0.5,
                     "min_through_hole_annular_width": 0.15,
                     "min_track_width": 0.2,
                     "min_via_diameter": 0.6,

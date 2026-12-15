@@ -1253,6 +1253,14 @@ def test_electronics_check_cli_passes() -> None:
     out = proc.stdout
     assert out.rstrip().endswith("0 violation(s)")
     assert "[ok] electronics (validate/budget/generate/erc)" in out
+    assert "[warn - NOT ORDERABLE] pcba (pcb_gen/drc/svg/cpl)" in out
+    assert "ipc net group" in out
+    assert re.search(
+        r"^pcba: DRC 0 violation\(s\) \| completeness 79 unplaced, 5 unrouted \| "
+        r"kicad-cli (skipped|ok)",
+        out,
+        re.M,
+    )
     assert "VIOLATION" not in out
     for sku in SKUS:
         for rail in spec.RAILS[sku]:
@@ -1260,6 +1268,19 @@ def test_electronics_check_cli_passes() -> None:
     for sku, bank in (("base", 0), ("edge", 7000)):
         pattern = rf"^{sku}\s+holdup bank {bank} uF \| violations 0 \| kicad-cli (skipped|ok)$"
         assert re.search(pattern, out, re.M), sku
+
+
+def test_electronics_check_pcba_reports_drc_violation(monkeypatch: pytest.MonkeyPatch) -> None:
+    from scripts import electronics_check
+
+    monkeypatch.setattr(
+        electronics_check.pcb_check,
+        "drc",
+        lambda _p: [spec.Violation("clearance", "X/Y", "synthetic DRC bug")],
+    )
+    found, rows = electronics_check.check_pcba()
+    assert ("clearance", "X/Y") in _rules(found)
+    assert any("pcba: DRC 1 violation(s)" in r and "NOT ORDERABLE" in r for r in rows)
 
 
 def test_electronics_check_fails_loudly_on_bad_rail(monkeypatch: pytest.MonkeyPatch) -> None:
