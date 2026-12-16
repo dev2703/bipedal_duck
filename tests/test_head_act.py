@@ -15,6 +15,7 @@ from sim.head_act import (
     CONTROL_HZ,
     ENSEMBLE_M,
     ChunkPolicy,
+    DemoEpisode,
     EvalMetrics,
     GazeAgent,
     collect_demos,
@@ -97,6 +98,13 @@ def test_collect_and_fit_fast_and_bitwise_deterministic(model: mujoco.MjModel) -
     assert np.all(np.isfinite(weights[0]))
     assert np.array_equal(weights[0], weights[1])
     assert weights[0].tobytes() == weights[1].tobytes()
+
+
+@pytest.mark.parametrize("bad", [True, 2.5, "3", None, 0, -1])
+def test_fit_rejects_bad_chunk_size(bad: object) -> None:
+    ep = DemoEpisode(np.zeros((12, 8)), np.zeros((12, 4)), np.zeros((12, 3)))
+    with pytest.raises(ValueError, match="chunk_size"):
+        ChunkPolicy.fit([ep], chunk_size=bad)  # type: ignore[arg-type]
 
 
 def test_predict_chunk_shape_and_validation(model: mujoco.MjModel) -> None:
@@ -185,6 +193,12 @@ def test_gaze_agent_clamps_to_limits(policy: ChunkPolicy | None) -> None:
 
 
 # --- dataset export ---
+
+
+def test_export_dataset_rejects_empty_episode(tmp_path: Path) -> None:
+    empty = DemoEpisode(np.zeros((0, 8)), np.zeros((0, 4)), np.zeros((0, 3)))
+    with pytest.raises(ValueError, match="empty"):
+        export_dataset([empty], tmp_path / "ds")
 
 
 def test_export_dataset_lerobot_fields(model: mujoco.MjModel, tmp_path: Path) -> None:

@@ -169,6 +169,24 @@ class ChunkPolicy:
         """Fit closed-form ridge regression from 8-dim observations to action chunks."""
         if not demos:
             raise ValueError("demos must not be empty")
+        if isinstance(chunk_size, bool) or not isinstance(chunk_size, int) or chunk_size < 1:
+            raise ValueError(f"chunk_size must be an int >= 1, got {chunk_size!r}")
+        if not math.isfinite(ridge) or ridge < 0.0:
+            raise ValueError(f"ridge must be finite and >= 0, got {ridge}")
+
+        x_rows: list[np.ndarray] = []
+        y_rows: list[np.ndarray] = []
+        for ep in demos:
+            t_len = len(ep.obs)
+            if t_len < chunk_size:
+                raise ValueError(f"Episode length {t_len} < chunk_size {chunk_size}")
+            for t in range(t_len - chunk_size + 1):
+                x_rows.append(np.append(ep.obs[t], 1.0))
+                y_rows.append(ep.actions[t : t + chunk_size].reshape(-1))
+
+        x_mat = np.asarray(x_rows, dtype=np.float64)
+        y_mat = np.asarray(y_rows, dtype=np.float64)
+        reg = np.diag([float(ridge)] * OBS_DIM + [1e-8])
         if chunk_size < 1:
             raise ValueError(f"chunk_size must be >= 1, got {chunk_size}")
         ridge = require_real(ridge, "ridge", lo=0.0)
@@ -302,6 +320,27 @@ def export_dataset(demos: Sequence[DemoEpisode], out_dir: str | Path) -> dict[st
         raise ValueError("episodes must be non-empty with matching obs/actions")
     root = Path(out_dir)
     root.mkdir(parents=True, exist_ok=True)
+
+    obs_list: list[np.ndarray] = []
+    act_list: list[np.ndarray] = []
+    ep_idx_list: list[np.ndarray] = []
+    frame_idx_list: list[np.ndarray] = []
+    ts_list: list[np.ndarray] = []
+    done_list: list[np.ndarray] = []
+
+    for ep_idx, ep in enumerate(demos):
+        n = len(ep.obs)
+        if n == 0:
+            raise ValueError(f"episode {ep_idx} is empty")
+        obs_list.append(np.asarray(ep.obs, dtype=np.float64))
+        act_list.append(np.asarray(ep.actions, dtype=np.float64))
+        ep_idx_list.append(np.full(n, ep_idx, dtype=np.int64))
+        frames = np.arange(n, dtype=np.int64)
+        frame_idx_list.append(frames)
+        ts_list.append(frames.astype(np.float64) / float(CONTROL_HZ))
+        done = np.zeros(n, dtype=bool)
+        done[-1] = True
+        done_list.append(done)
 
     frames = [np.arange(len(ep.obs), dtype=np.int64) for ep in demos]
     columns = {
