@@ -3,17 +3,22 @@
 Controllers consume `Obs` (logical joint space, ordered by JOINTS) and drive the robot via
 `step` / `apply_targets`, timing themselves with `Obs.t` and `dt`. Anything MuJoCo-specific
 (`model`, `data`, `has_self_collision`, `sim_warnings`, push forces) is sim-only: a hardware
-adapter for real servos need not provide it.
+adapter for real servos need not provide it. MuJoCo is imported lazily, so this module (contract,
+constants, validators) also imports on a robot computer without MuJoCo.
 """
+
+from __future__ import annotations
 
 import numbers
 from collections.abc import Mapping
 from dataclasses import dataclass
 from math import isfinite
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 
-import mujoco
 import numpy as np
+
+if TYPE_CHECKING:
+    import mujoco
 
 JOINTS: tuple[str, ...] = (
     "left_hip_yaw",
@@ -46,11 +51,78 @@ STALL_ARR: np.ndarray = np.array([STALL_NM[j] for j in JOINTS], dtype=float)
 # right_hip_pitch (+Y) and right_antenna mirror left-side axes;
 # roll/yaw use right-handed world axes.
 DEFAULT_SIGNS: dict[str, float] = {"right_hip_pitch": -1.0, "right_antenna": -1.0}
+RAMP_S = 0.5
+MIN_UP_Z = 0.7  # uprightness limit: cosine of the trunk tilt angle
+# Symmetric logical pose in HAL space (SimHAL handles right_hip_pitch sign flip).
+CROUCH_POSE: dict[str, float] = {
+    "left_hip_pitch": -0.35,
+    "right_hip_pitch": -0.35,
+    "left_knee": 0.70,
+    "right_knee": 0.70,
+    "left_ankle": -0.35,
+    "right_ankle": -0.35,
+}
+
+
+def ramp_factor(t: float) -> float:
+    """Linearly ramp from 0.0 to 1.0 over [0, RAMP_S]."""
+    return min(1.0, max(0.0, t) / RAMP_S)
 
 
 def is_real(value: object) -> bool:
     """Return True for real numbers, excluding bool and np.bool_."""
     return isinstance(value, numbers.Real) and not isinstance(value, bool | np.bool_)
+
+
+def require_real(
+    value: object,
+    name: str,
+    *,
+    lo: float | None = None,
+    hi: float | None = None,
+    gt: float | None = None,
+) -> float:
+    """Return `value` as a finite float; `lo`/`hi` are inclusive bounds, `gt` is exclusive.
+
+    Raises ValueError naming `name` for bools, non-reals, NaN/inf, overflow and bound violations.
+    """
+    try:
+        out = float(value) if is_real(value) else float("nan")
+    except OverflowError:
+        out = float("nan")
+    if (
+        not isfinite(out)
+        or (lo is not None and out < lo)
+        or (hi is not None and out > hi)
+        or (gt is not None and out <= gt)
+    ):
+        limits = ((">=", lo), ("<=", hi), (">", gt))
+        bounds = "".join(f" and {op} {v}" for op, v in limits if v is not None)
+        raise ValueError(f"{name} must be a finite real number{bounds}: {value!r}")
+    return out
+
+
+def require_vec(values: object, length: int, name: str) -> np.ndarray:
+    """Return `values` as a new finite float64 array of shape (length,).
+
+    Raises ValueError naming `name` for bools, non-numeric dtypes, wrong shape or NaN/inf.
+    """
+    raw = np.asarray(values)
+    # numpy silently promotes a bool mixed into a float list, so lists are checked per element.
+    mixed_bool = isinstance(values, list | tuple) and any(
+        isinstance(v, bool | np.bool_) for v in values
+    )
+    if mixed_bool or raw.dtype.kind not in "iuf" or raw.shape != (length,):
+        raise ValueError(f"{name} must be {length} finite numbers: {values!r}")
+    if not np.all(np.isfinite(raw)):
+        raise ValueError(f"{name} must be {length} finite numbers: {values!r}")
+    return raw.astype(np.float64)
+
+
+def is_tilted(gravity: np.ndarray) -> bool:
+    """Return True if body-frame projected gravity shows the trunk past the uprightness limit."""
+    g = require_vec(gravity, 3, "gravity")
+    return bool(float(-g[2]) < MIN_UP_Z)
 
 
 @dataclass(frozen=True)
@@ -65,7 +137,7 @@ class Calibration:
         cls,
         signs: Mapping[str, float] | None = None,
         offsets: Mapping[str, float] | None = None,
-    ) -> "Calibration":
+    ) -> Calibration:
         """Merge sign overrides onto DEFAULT_SIGNS and validate everything once."""
         sign_map = {**DEFAULT_SIGNS, **(signs or {})}
         offset_map = dict(offsets or {})
@@ -98,14 +170,20 @@ def pack_joints(values: dict[str, float], label: str = "Targets") -> np.ndarray:
 
 @dataclass(frozen=True)
 class Obs:
-    """Logical-space simulation state snapshot ordered by JOINTS."""
+    """Portable logical-space state snapshot; joint arrays are ordered by JOINTS.
+
+    `gravity` (unit vector) and `gyro` (rad/s) are body-frame IMU readings. `root_z` is None
+    where trunk height is unobservable (hardware).
+    """
 
     t: float
     qpos: np.ndarray
     qvel: np.ndarray
     torque: np.ndarray
-    root_z: float
+    root_z: float | None
     trunk_up_z: float
+    gravity: np.ndarray | None = None
+    gyro: np.ndarray | None = None
 
 
 class SimHAL:
@@ -122,6 +200,8 @@ class SimHAL:
         signs: dict[str, float] | None = None,
         offsets: dict[str, float] | None = None,
     ) -> None:
+        import mujoco
+
         self.model = model
         self.data = mujoco.MjData(model)
         mujoco.mj_forward(model, self.data)
@@ -183,6 +263,10 @@ class SimHAL:
 
     def read_obs(self) -> Obs:
         """Read logical-space state ordered by JOINTS."""
+        import mujoco
+
+        mat = np.empty(9, dtype=np.float64)
+        mujoco.mju_quat2Mat(mat, self.data.qpos[3:7])
         return Obs(
             t=float(self.data.time),
             qpos=self.read_qpos(),
@@ -190,6 +274,8 @@ class SimHAL:
             torque=self.data.actuator_force[self.act_ids] * self.signs,
             root_z=float(self.data.xpos[self.base_id, 2]),
             trunk_up_z=float(self.data.xmat[self.trunk_id, 8]),
+            gravity=mat.reshape(3, 3).T @ np.array([0.0, 0.0, -1.0], dtype=np.float64),
+            gyro=self.data.qvel[3:6].copy(),
         )
 
     def _write_ctrl(self, raw: np.ndarray) -> None:
@@ -202,6 +288,8 @@ class SimHAL:
     def _advance(self, push_xy: tuple[float, float] | None) -> Obs:
         if push_xy is not None:
             self.data.xfrc_applied[self.trunk_id, :2] = push_xy
+        import mujoco
+
         mujoco.mj_step(self.model, self.data)
         return self.read_obs()
 
@@ -243,6 +331,8 @@ class SimHAL:
 
         Sim-only diagnostic: a hardware HAL would report its own faults instead.
         """
+        import mujoco
+
         return {
             w.name.removeprefix("mjWARN_"): int(self.data.warning[w.value].number)
             for w in mujoco.mjtWarning.__members__.values()

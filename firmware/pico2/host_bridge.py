@@ -5,6 +5,8 @@ No pyserial dependency: pass any object with ``write(bytes)`` and either ``readl
 Reads must be non-blocking-ish: an empty/``None`` line means "nothing available".
 """
 
+import math
+
 from firmware.pico2 import protocol
 
 HB_SEQ_MOD = 1 << 16
@@ -18,7 +20,7 @@ class PicoHostBridge:
         self._hb_seq = 0
         self.bad_frames = 0
         self.foot = None  # (left, right, estop) bools, or None before the first FOOT
-        self.imu = None  # (qx, qy, qz, qw, age_ms)
+        self.imu = None  # (qx, qy, qz, qw, gx, gy, gz, age_ms)
         self.fault = None  # (active: bool, reason: str)
 
     # -- host -> pico ----------------------------------------------------------------
@@ -37,6 +39,8 @@ class PicoHostBridge:
 
     def send_antennas(self, left_us, right_us):
         """Send an ``ANT`` frame (pico clamps to 1000-2000 us)."""
+        if not (math.isfinite(left_us) and math.isfinite(right_us)):
+            raise ValueError("antenna pulse widths must be finite")
         self._write(protocol.encode("ANT", int(left_us), int(right_us)))
 
     # -- pico -> host ----------------------------------------------------------------
@@ -48,18 +52,31 @@ class PicoHostBridge:
     def parse(line):
         """Decode one frame into ``(msg_type, value)``; ValueError if malformed.
 
-        FOOT -> ``(left, right, estop)`` bools; IMU -> ``(qx, qy, qz, qw, age_ms)``;
+        FOOT -> ``(left, right, estop)`` bools; IMU -> ``(qx, qy, qz, qw, gx, gy, gz, age_ms)``;
         FAULT -> ``(active, reason)``; HB/ANT echoes -> raw field tuples.
+        IMU also requires a unit quaternion (norm within 1e-2) and ``age_ms >= 0``.
         """
         msg_type, fields = protocol.decode(line)
         if msg_type == "FOOT":
             if len(fields) != 3:
                 raise ValueError("FOOT needs 3 fields")
+            if any(f not in ("0", "1") for f in fields):
+                raise ValueError("FOOT fields must be 0 or 1")
             return msg_type, tuple(f == "1" for f in fields)
         if msg_type == "IMU":
-            if len(fields) != 5:
-                raise ValueError("IMU needs 5 fields")
-            return msg_type, (*(float(f) for f in fields[:4]), int(fields[4]))
+            if len(fields) != 8:
+                raise ValueError("IMU needs 8 fields")
+            values = tuple(float(f) for f in fields[:7])
+            if not all(math.isfinite(v) for v in values):
+                raise ValueError("IMU quaternion and gyro must be finite")
+            age_ms = int(fields[7])
+            if age_ms < 0:
+                raise ValueError("IMU age_ms must be >= 0")
+            qx, qy, qz, qw = values[:4]
+            norm = math.sqrt(qx * qx + qy * qy + qz * qz + qw * qw)
+            if abs(norm - 1.0) > 1e-2:
+                raise ValueError(f"IMU quaternion not unit: norm={norm}")
+            return msg_type, (*values, age_ms)
         if msg_type == "FAULT":
             if len(fields) != 2:
                 raise ValueError("FAULT needs 2 fields")

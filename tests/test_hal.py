@@ -1,10 +1,26 @@
 """Pytest suite for SimHAL safety guards, HeadTeleop, payloads, and standing targets."""
 
+import math
+import subprocess
+import sys
+from pathlib import Path
+
 import mujoco
+import numpy as np
 import pytest
 
 from sim.duck import SCENE_PATH, build_model, standing_targets
-from sim.hal import HEAD_JOINTS, JOINTS, MG90S_STALL_NM, STS3215_STALL_NM, SimHAL
+from sim.hal import (
+    HEAD_JOINTS,
+    JOINTS,
+    MG90S_STALL_NM,
+    RAMP_S,
+    STS3215_STALL_NM,
+    SimHAL,
+    ramp_factor,
+    require_real,
+    require_vec,
+)
 from sim.teleop import KEY_CENTER, KEY_DOWN, KEY_LEFT, KEY_RIGHT, KEY_TOGGLE, KEY_UP, HeadTeleop
 
 
@@ -220,8 +236,11 @@ def test_dt_matches_model_timestep_and_obs_t_advances(pos_model: mujoco.MjModel)
     assert obs.t == pytest.approx(5 * hal.dt)
 
 
-def test_sim_warnings_clean_then_badqpos(pos_model: mujoco.MjModel) -> None:
+def test_sim_warnings_clean_then_badqpos(
+    pos_model: mujoco.MjModel, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     """Verify sim_warnings is {} on a clean rollout and names BADQPOS after NaN qpos."""
+    monkeypatch.chdir(tmp_path)  # MuJoCo writes MUJOCO_LOG.TXT to cwd on the first warning
     hal = SimHAL(pos_model)
     obs = hal.read_obs()
     for _ in range(100):
@@ -231,3 +250,160 @@ def test_sim_warnings_clean_then_badqpos(pos_model: mujoco.MjModel) -> None:
     hal.data.qpos[hal.qpos_adr[0]] = float("nan")
     hal.step(standing_targets(obs.t))
     assert hal.sim_warnings() == {"BADQPOS": 1}
+
+
+@pytest.mark.parametrize("value", [0, -3, 2.5, np.int64(4), np.uint8(7), np.float32(0.25)])
+def test_require_real_accepts_finite_reals(value: object) -> None:
+    """Verify ints, floats and numpy scalars come back as the equal Python float."""
+    out = require_real(value, "x")
+    assert type(out) is float and out == float(value)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [True, np.bool_(False), float("nan"), float("inf"), -np.inf, np.float64("nan"), 10**400]
+    + ["1.0", None, 1j],
+)
+def test_require_real_rejects_non_finite_and_non_real(value: object) -> None:
+    """Verify bools, NaN/inf, overflowing ints, strings, None and complex are rejected by name."""
+    with pytest.raises(ValueError, match="gain must be a finite real number"):
+        require_real(value, "gain")
+
+
+def test_require_real_bounds() -> None:
+    """Verify lo/hi are inclusive, gt is exclusive, and the message names the bound."""
+    assert require_real(0.0, "x", lo=0.0, hi=1.0) == 0.0
+    assert require_real(1, "x", lo=0.0, hi=1.0) == 1.0
+    assert require_real(1e-9, "x", gt=0.0) == 1e-9
+    for value, kwargs, match in (
+        (-0.1, {"lo": 0.0}, ">= 0.0"),
+        (1.1, {"hi": 1.0}, "<= 1.0"),
+        (0.0, {"gt": 0.0}, "> 0.0"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            require_real(value, "x", **kwargs)
+
+
+@pytest.mark.parametrize(
+    "values",
+    [[1, 2, 3], [0.5, -1.0, 2.0], np.array([1, 2, 3], dtype=np.uint8), np.arange(3.0)],
+)
+def test_require_vec_accepts_1d_numeric(values: object) -> None:
+    """Verify int/uint/float lists and arrays return a new float64 array of shape (n,)."""
+    out = require_vec(values, 3, "v")
+    assert out.dtype == np.float64 and out.shape == (3,)
+    assert out.tolist() == pytest.approx(list(np.asarray(values, dtype=float)))
+    assert out is not values
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        [1.0, 2.0],
+        [[1.0, 2.0, 3.0]],
+        np.zeros((3, 1)),
+        [1.0, True, 2.0],
+        [1.0, np.bool_(True), 2.0],
+        np.array([True, False, True]),
+        [1.0, None, 2.0],
+        ["1", "2", "3"],
+        [1.0, float("nan"), 2.0],
+        np.array([0.0, np.inf, 1.0]),
+        [-np.inf, 0.0, 1.0],
+    ],
+)
+def test_require_vec_rejects(values: object) -> None:
+    """Verify wrong length/shape, bools, object/str dtypes and NaN/inf are rejected by name."""
+    with pytest.raises(ValueError, match="v must be 3 finite numbers"):
+        require_vec(values, 3, "v")
+
+
+def test_ramp_factor() -> None:
+    """Verify 0 at/before t=0, linear t/RAMP_S inside the ramp, and 1 at/after RAMP_S."""
+    for t in (-1.0, 0.0):
+        assert ramp_factor(t) == 0.0
+    for frac in (0.1, 0.5, 0.9):
+        assert ramp_factor(frac * RAMP_S) == pytest.approx(frac)
+    for t in (RAMP_S, 2 * RAMP_S):
+        assert ramp_factor(t) == 1.0
+
+
+def _quat_wxyz(axis: tuple[float, float, float], angle: float) -> np.ndarray:
+    """MuJoCo scalar-first unit quaternion for a rotation of `angle` rad about `axis`."""
+    u = np.asarray(axis, dtype=float) / np.linalg.norm(axis)
+    return np.array([math.cos(angle / 2), *(math.sin(angle / 2) * u)])
+
+
+def _rodrigues(axis: tuple[float, float, float], angle: float) -> np.ndarray:
+    """Body-to-world rotation matrix from axis-angle (independent of MuJoCo's quat2Mat)."""
+    x, y, z = np.asarray(axis, dtype=float) / np.linalg.norm(axis)
+    k = np.array([[0.0, -z, y], [z, 0.0, -x], [-y, x, 0.0]])
+    return np.eye(3) + math.sin(angle) * k + (1.0 - math.cos(angle)) * (k @ k)
+
+
+def test_read_obs_gravity_upright_and_gyro_at_rest(pos_model: mujoco.MjModel) -> None:
+    """Verify the keyframe-free initial pose reads gravity (0, 0, -1) and zero gyro."""
+    obs = SimHAL(pos_model).read_obs()
+    assert obs.gravity.shape == obs.gyro.shape == (3,)
+    assert obs.gravity.dtype == obs.gyro.dtype == np.float64
+    np.testing.assert_allclose(obs.gravity, (0.0, 0.0, -1.0), atol=1e-12)
+    np.testing.assert_array_equal(obs.gyro, 0.0)
+    assert abs(-obs.gravity[2] - obs.trunk_up_z) < 1e-12
+
+
+@pytest.mark.parametrize(
+    ("axis", "angle", "analytic"),
+    [
+        ((1.0, 0.0, 0.0), math.pi / 2, (0.0, -1.0, 0.0)),
+        ((0.0, 1.0, 0.0), math.pi / 2, (1.0, 0.0, 0.0)),
+        ((0.0, 0.0, 1.0), 1.1, (0.0, 0.0, -1.0)),  # pure yaw leaves body-frame gravity alone
+        ((1.0, 0.0, 0.0), math.pi, (0.0, 0.0, 1.0)),  # upside down
+        ((1.0, 2.0, 3.0), 0.6, None),
+        ((-0.4, 0.9, 0.2), 2.3, None),
+    ],
+)
+def test_read_obs_gravity_and_gyro_under_tilt(
+    pos_model: mujoco.MjModel, axis: tuple[float, float, float], angle: float, analytic
+) -> None:
+    """Verify gravity == R(qpos[3:7]).T @ (0, 0, -1), -gravity[2] == trunk_up_z, gyro == qvel."""
+    hal = SimHAL(pos_model)
+    hal.data.qpos[3:7] = _quat_wxyz(axis, angle)
+    hal.data.qvel[3:6] = (0.3, -1.2, 2.5)
+    mujoco.mj_forward(hal.model, hal.data)  # trunk xmat is only current after kinematics
+    obs = hal.read_obs()
+
+    expected = _rodrigues(axis, angle).T @ np.array([0.0, 0.0, -1.0])
+    np.testing.assert_allclose(obs.gravity, expected, atol=1e-12)
+    if analytic is not None:
+        np.testing.assert_allclose(obs.gravity, analytic, atol=1e-12)
+    assert np.linalg.norm(obs.gravity) == pytest.approx(1.0, abs=1e-12)
+    assert abs(-obs.gravity[2] - obs.trunk_up_z) < 1e-12
+    np.testing.assert_array_equal(obs.gyro, hal.data.qvel[3:6])
+
+    obs.gyro[:] = 99.0  # Obs must own its gyro array, not alias MjData
+    assert hal.data.qvel[3:6].tolist() == [0.3, -1.2, 2.5]
+
+
+def test_hal_imports_without_mujoco() -> None:
+    """Verify `import sim.hal` and its portable contract load with mujoco blocked."""
+    names = (
+        "JOINTS CROUCH_POSE RAMP_S MIN_UP_Z ramp_factor Calibration Obs require_real require_vec "
+        "pack_joints is_tilted"
+    )
+    code = (
+        "import sys; sys.modules['mujoco'] = None; import sim.hal as h; "
+        f"missing = [n for n in {names.split()!r} if not hasattr(h, n)]; "
+        "assert not missing, missing; assert sys.modules['mujoco'] is None; "
+        "h.pack_joints(dict.fromkeys(h.JOINTS, 0.0)); h.Calibration.from_overrides(); "
+        "assert h.MIN_UP_Z == 0.7; "
+        "assert not h.is_tilted([0.0, 0.0, -1.0]) and not h.is_tilted([0.0, 0.0, -0.7]); "
+        "assert h.is_tilted([1.0, 0.0, 0.0]) and h.is_tilted([0.0, 0.0, 1.0]); "
+        "assert sys.modules['mujoco'] is None"
+    )
+    run = subprocess.run(
+        [sys.executable, "-c", code],
+        cwd=Path(__file__).resolve().parents[1],
+        capture_output=True,
+        text=True,
+    )
+    assert run.returncode == 0, run.stderr

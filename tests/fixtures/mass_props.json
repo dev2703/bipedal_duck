@@ -4,43 +4,43 @@
   "parts": {
     "torso_base": {
       "parent": "trunk_assembly",
-      "mass_kg": 0.0539041,
+      "mass_kg": 0.1090878,
       "com_m": [
-        -0.072,
-        -0.004829676,
-        0.007458537
+        -0.074452153,
+        0.006389905,
+        0.023688048
       ],
       "inertia_kgm2": [
         [
-          6.29873e-05,
-          -0.0,
-          -0.0
+          0.0001210318,
+          5.7308e-06,
+          5.717e-06
         ],
         [
-          -0.0,
-          2.51251e-05,
-          6.4354e-06
+          5.7308e-06,
+          6.88983e-05,
+          -1.4943e-05
         ],
         [
-          -0.0,
-          6.4354e-06,
-          5.76479e-05
+          5.717e-06,
+          -1.4943e-05,
+          0.0001038411
         ]
       ],
-      "printed_g": 32.9041,
+      "printed_g": 17.0878,
       "bom": [
         {
           "name": "cradle",
-          "mass_g": 32.9041,
+          "mass_g": 17.0878,
           "size_m": [
             0.064,
             0.0914,
-            0.0425
+            0.0065
           ],
           "center_m": [
             -0.072,
             0.0,
-            0.01075
+            -0.00725
           ],
           "est": true,
           "printed": true,
@@ -64,21 +64,140 @@
           "group": "electronics"
         },
         {
-          "name": "5v_buck",
-          "mass_g": 8.0,
+          "name": "duck_carrier_pcb",
+          "mass_g": 27.0,
           "size_m": [
-            0.028,
-            0.018,
-            0.01
+            0.06,
+            0.088,
+            0.0016
           ],
           "center_m": [
             -0.072,
-            -0.03185,
-            0.033
+            0.0,
+            0.0308
           ],
           "est": true,
           "printed": false,
           "group": "electronics"
+        },
+        {
+          "name": "carrier_low_parts",
+          "mass_g": 10.0,
+          "size_m": [
+            0.039,
+            0.011,
+            0.008
+          ],
+          "center_m": [
+            -0.072,
+            0.017,
+            0.0356
+          ],
+          "est": true,
+          "printed": false,
+          "group": "electronics"
+        },
+        {
+          "name": "k_estop_relay",
+          "mass_g": 22.0,
+          "size_m": [
+            0.031,
+            0.016,
+            0.0239
+          ],
+          "center_m": [
+            -0.0855,
+            0.035,
+            0.04355
+          ],
+          "est": true,
+          "printed": false,
+          "group": "electronics"
+        },
+        {
+          "name": "bno085",
+          "mass_g": 3.0,
+          "size_m": [
+            0.0255,
+            0.0205,
+            0.008
+          ],
+          "center_m": [
+            -0.05575,
+            0.03355,
+            0.0356
+          ],
+          "est": true,
+          "printed": false,
+          "group": "electronics"
+        },
+        {
+          "name": "pico2",
+          "mass_g": 4.0,
+          "size_m": [
+            0.051,
+            0.021,
+            0.008
+          ],
+          "center_m": [
+            -0.0685,
+            0.0,
+            0.0356
+          ],
+          "est": true,
+          "printed": false,
+          "group": "electronics"
+        },
+        {
+          "name": "j_batt_xt60",
+          "mass_g": 4.0,
+          "size_m": [
+            0.016,
+            0.0082,
+            0.017
+          ],
+          "center_m": [
+            -0.0835,
+            -0.0397,
+            0.0401
+          ],
+          "est": true,
+          "printed": false,
+          "group": "electronics"
+        },
+        {
+          "name": "f_main_clip",
+          "mass_g": 3.0,
+          "size_m": [
+            0.0145,
+            0.0075,
+            0.0139
+          ],
+          "center_m": [
+            -0.06775,
+            -0.03975,
+            0.03855
+          ],
+          "est": true,
+          "printed": false,
+          "group": "electronics"
+        },
+        {
+          "name": "lid_standoffs",
+          "mass_g": 6.0,
+          "size_m": [
+            0.0558,
+            0.0648,
+            0.034
+          ],
+          "center_m": [
+            -0.072,
+            -0.01,
+            0.013
+          ],
+          "est": true,
+          "printed": false,
+          "group": "fastener"
         },
         {
           "name": "fasteners",
@@ -115,16 +234,94 @@
           ]
         },
         {
-          "name": "5v_buck",
+          "name": "duck_carrier_pcb",
           "center_m": [
             -0.072,
-            -0.03185,
-            0.033
+            0.0,
+            0.0308
           ],
           "size_m": [
-            0.028,
-            0.018,
-            0.01
+            0.06,
+            0.088,
+            0.0016
+          ]
+        },
+        {
+          "name": "carrier_low_parts",
+          "center_m": [
+            -0.072,
+            0.017,
+            0.0356
+          ],
+          "size_m": [
+            0.039,
+            0.011,
+            0.008
+          ]
+        },
+        {
+          "name": "k_estop_relay",
+          "center_m": [
+            -0.0855,
+            0.035,
+            0.04355
+          ],
+          "size_m": [
+            0.031,
+            0.016,
+            0.0239
+          ]
+        },
+        {
+          "name": "bno085",
+          "center_m": [
+            -0.05575,
+            0.03355,
+            0.0356
+          ],
+          "size_m": [
+            0.0255,
+            0.0205,
+            0.008
+          ]
+        },
+        {
+          "name": "pico2",
+          "center_m": [
+            -0.0685,
+            0.0,
+            0.0356
+          ],
+          "size_m": [
+            0.051,
+            0.021,
+            0.008
+          ]
+        },
+        {
+          "name": "j_batt_xt60",
+          "center_m": [
+            -0.0835,
+            -0.0397,
+            0.0401
+          ],
+          "size_m": [
+            0.016,
+            0.0082,
+            0.017
+          ]
+        },
+        {
+          "name": "f_main_clip",
+          "center_m": [
+            -0.06775,
+            -0.03975,
+            0.03855
+          ],
+          "size_m": [
+            0.0145,
+            0.0075,
+            0.0139
           ]
         }
       ],
@@ -132,43 +329,43 @@
     },
     "torso_edge": {
       "parent": "trunk_assembly",
-      "mass_kg": 0.1119041,
+      "mass_kg": 0.1695878,
       "com_m": [
-        -0.072,
-        -0.002594537,
-        0.00910642
+        -0.073484482,
+        0.002404127,
+        0.019605196
       ],
       "inertia_kgm2": [
         [
-          0.000108793,
-          -0.0,
-          -0.0
+          0.0001758448,
+          7.2238e-06,
+          6.5375e-06
         ],
         [
-          -0.0,
-          4.71403e-05,
-          5.4257e-06
+          7.2238e-06,
+          9.99891e-05,
+          -1.40367e-05
         ],
         [
-          -0.0,
-          5.4257e-06,
-          0.0001102383
+          6.5375e-06,
+          -1.40367e-05,
+          0.0001591578
         ]
       ],
-      "printed_g": 32.9041,
+      "printed_g": 17.0878,
       "bom": [
         {
           "name": "cradle",
-          "mass_g": 32.9041,
+          "mass_g": 17.0878,
           "size_m": [
             0.064,
             0.0914,
-            0.0425
+            0.0065
           ],
           "center_m": [
             -0.072,
             0.0,
-            0.01075
+            -0.00725
           ],
           "est": true,
           "printed": true,
@@ -209,38 +406,157 @@
           "group": "electronics"
         },
         {
-          "name": "5v_5a_buck",
-          "mass_g": 12.0,
+          "name": "duck_carrier_pcb",
+          "mass_g": 27.0,
           "size_m": [
-            0.03,
-            0.02,
-            0.01
+            0.06,
+            0.088,
+            0.0016
           ],
           "center_m": [
             -0.072,
-            -0.03185,
-            0.033
+            0.0,
+            0.0308
           ],
           "est": true,
           "printed": false,
           "group": "electronics"
         },
         {
-          "name": "holdup_caps_2x3300uF",
-          "mass_g": 4.0,
+          "name": "carrier_low_parts",
+          "mass_g": 10.0,
           "size_m": [
-            0.026,
-            0.02,
-            0.012
+            0.039,
+            0.011,
+            0.008
           ],
           "center_m": [
             -0.072,
-            0.03185,
-            0.034
+            0.017,
+            0.0356
           ],
           "est": true,
           "printed": false,
           "group": "electronics"
+        },
+        {
+          "name": "k_estop_relay",
+          "mass_g": 22.0,
+          "size_m": [
+            0.031,
+            0.016,
+            0.0239
+          ],
+          "center_m": [
+            -0.0855,
+            0.035,
+            0.04355
+          ],
+          "est": true,
+          "printed": false,
+          "group": "electronics"
+        },
+        {
+          "name": "bno085",
+          "mass_g": 3.0,
+          "size_m": [
+            0.0255,
+            0.0205,
+            0.008
+          ],
+          "center_m": [
+            -0.05575,
+            0.03355,
+            0.0356
+          ],
+          "est": true,
+          "printed": false,
+          "group": "electronics"
+        },
+        {
+          "name": "pico2",
+          "mass_g": 4.0,
+          "size_m": [
+            0.051,
+            0.021,
+            0.008
+          ],
+          "center_m": [
+            -0.0685,
+            0.0,
+            0.0356
+          ],
+          "est": true,
+          "printed": false,
+          "group": "electronics"
+        },
+        {
+          "name": "j_batt_xt60",
+          "mass_g": 4.0,
+          "size_m": [
+            0.016,
+            0.0082,
+            0.017
+          ],
+          "center_m": [
+            -0.0835,
+            -0.0397,
+            0.0401
+          ],
+          "est": true,
+          "printed": false,
+          "group": "electronics"
+        },
+        {
+          "name": "f_main_clip",
+          "mass_g": 3.0,
+          "size_m": [
+            0.0145,
+            0.0075,
+            0.0139
+          ],
+          "center_m": [
+            -0.06775,
+            -0.03975,
+            0.03855
+          ],
+          "est": true,
+          "printed": false,
+          "group": "electronics"
+        },
+        {
+          "name": "holdup_caps_7x1000uF",
+          "mass_g": 10.5,
+          "size_m": [
+            0.044,
+            0.021,
+            0.0105
+          ],
+          "center_m": [
+            -0.0705,
+            -0.0247,
+            0.03685
+          ],
+          "est": true,
+          "printed": false,
+          "group": "electronics"
+        },
+        {
+          "name": "lid_standoffs",
+          "mass_g": 6.0,
+          "size_m": [
+            0.0558,
+            0.0648,
+            0.0324
+          ],
+          "center_m": [
+            -0.072,
+            -0.01,
+            0.0138
+          ],
+          "est": true,
+          "printed": false,
+          "group": "fastener"
         },
         {
           "name": "fasteners",
@@ -290,29 +606,107 @@
           ]
         },
         {
-          "name": "5v_5a_buck",
+          "name": "duck_carrier_pcb",
           "center_m": [
             -0.072,
-            -0.03185,
-            0.033
+            0.0,
+            0.0308
           ],
           "size_m": [
-            0.03,
-            0.02,
-            0.01
+            0.06,
+            0.088,
+            0.0016
           ]
         },
         {
-          "name": "holdup_caps_2x3300uF",
+          "name": "carrier_low_parts",
           "center_m": [
             -0.072,
-            0.03185,
-            0.034
+            0.017,
+            0.0356
           ],
           "size_m": [
-            0.026,
-            0.02,
-            0.012
+            0.039,
+            0.011,
+            0.008
+          ]
+        },
+        {
+          "name": "k_estop_relay",
+          "center_m": [
+            -0.0855,
+            0.035,
+            0.04355
+          ],
+          "size_m": [
+            0.031,
+            0.016,
+            0.0239
+          ]
+        },
+        {
+          "name": "bno085",
+          "center_m": [
+            -0.05575,
+            0.03355,
+            0.0356
+          ],
+          "size_m": [
+            0.0255,
+            0.0205,
+            0.008
+          ]
+        },
+        {
+          "name": "pico2",
+          "center_m": [
+            -0.0685,
+            0.0,
+            0.0356
+          ],
+          "size_m": [
+            0.051,
+            0.021,
+            0.008
+          ]
+        },
+        {
+          "name": "j_batt_xt60",
+          "center_m": [
+            -0.0835,
+            -0.0397,
+            0.0401
+          ],
+          "size_m": [
+            0.016,
+            0.0082,
+            0.017
+          ]
+        },
+        {
+          "name": "f_main_clip",
+          "center_m": [
+            -0.06775,
+            -0.03975,
+            0.03855
+          ],
+          "size_m": [
+            0.0145,
+            0.0075,
+            0.0139
+          ]
+        },
+        {
+          "name": "holdup_caps_7x1000uF",
+          "center_m": [
+            -0.0705,
+            -0.0247,
+            0.03685
+          ],
+          "size_m": [
+            0.044,
+            0.021,
+            0.0105
           ]
         }
       ],
@@ -320,43 +714,43 @@
     },
     "head": {
       "parent": "head_assembly",
-      "mass_kg": 0.0721614,
+      "mass_kg": 0.0765538,
       "com_m": [
-        0.073775421,
-        0.0,
-        0.024239274
+        0.074711549,
+        -0.00044234,
+        0.023948991
       ],
       "inertia_kgm2": [
         [
-          7.31601e-05,
-          -0.0,
-          3.176e-07
+          7.89805e-05,
+          1.67e-08,
+          1.7859e-06
         ],
         [
-          -0.0,
-          1.93151e-05,
-          -0.0
+          1.67e-08,
+          2.48947e-05,
+          -5.35e-08
         ],
         [
-          3.176e-07,
-          -0.0,
-          6.26232e-05
+          1.7859e-06,
+          -5.35e-08,
+          6.56287e-05
         ]
       ],
-      "printed_g": 27.3614,
+      "printed_g": 31.7538,
       "bom": [
         {
           "name": "shell",
-          "mass_g": 27.3614,
+          "mass_g": 31.7538,
           "size_m": [
-            0.0268,
-            0.096,
-            0.052
+            0.041349,
+            0.1,
+            0.06484
           ],
           "center_m": [
-            0.0736,
+            0.080875,
             0.0,
-            0.02
+            0.02038
           ],
           "est": true,
           "printed": true,
