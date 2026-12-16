@@ -1,0 +1,36 @@
+{
+  "board": {
+    "design_settings": {
+      "defaults": {
+        "board_outline_line_width": 0.1,
+        "copper_line_width": 0.2,
+        "copper_text_size_h": 1.0,
+        "copper_text_size_v": 1.0,
+        "copper_text_thickness": 0.15,
+        "silk_line_width": 0.15,
+        "silk_text_size_h": 0.8,
+        "silk_text_size_v": 0.8,
+        "silk_text_thickness": 0.12
+      },
+      "rules": {
+        "min_clearance": 0.2,
+        "min_copper_edge_clearance": 0.5,
+        "min_hole_clearance": 0.25,
+        "min_hole_to_hole": 0.5,
+        "min_through_hole_annular_width": 0.15,
+        "min_track_width": 0.2,
+        "min_via_annular_width": 0.15,
+        "min_via_diameter": 0.6,
+        "min_via_drill": 0.3
+      }
+    }
+  },
+  "meta": {
+    "filename": "duck_carrier.kicad_pro",
+    "version": 1
+  },
+  "text_variables": {
+    "DATE": "2026-01-01",
+    "LICENSE": "CERN-OHL-P-2.0"
+  }
+}

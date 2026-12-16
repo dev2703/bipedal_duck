@@ -1,27 +1,83 @@
-Reference,Value,Quantity,Description,Footprint,SKU
-C_HOLDUP_1,3300uF_16V,1,Edge 2S Buck Input Holdup Capacitor 1,Capacitor_THT:CP_Radial_D12.5mm_P5.00mm,edge
-C_HOLDUP_2,3300uF_16V,1,Edge 2S Buck Input Holdup Capacitor 2,Capacitor_THT:CP_Radial_D12.5mm_P5.00mm,edge
-D_FAULT,RED_LED,1,Fault Status Indicator LED,LED_SMD:LED_0603_1608Metric,edge
-D_SBC_OR,SK84_SCHOTTKY_40V_8A,1,Edge SBC Holdup Reverse-Isolation ORing Schottky Diode,Diode_SMD:D_SMC,edge
-F_MAIN,25A_FUSE,1,Main Battery Protection Fuse,Fuse:Fuse_Blade_Mini_10.9x3.6mm,edge
-F_SBC,6A_FUSE,1,Edge Pre-E-Stop SBC Buck & Holdup Protection Fuse,Fuse:Fuse_Blade_Mini_10.9x3.6mm,edge
-J_ANT_L,MG90S_L,1,Left Antenna MG90S Servo Header,Connector_PinHeader_2.54mm:PinHeader_1x03_P2.54mm_Vertical,edge
-J_ANT_R,MG90S_R,1,Right Antenna MG90S Servo Header,Connector_PinHeader_2.54mm:PinHeader_1x03_P2.54mm_Vertical,edge
-J_BATT,XT60_2S_LIPO,1,2S LiPo XT60 Battery Input,Connector_AMASS:AMASS_XT60-M_1x02_P7.20mm_Vertical,edge
-J_FOOT_L,FOOT_SW_L,1,Left Foot Contact Switch Header,Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical,edge
-J_FOOT_R,FOOT_SW_R,1,Right Foot Contact Switch Header,Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical,edge
-J_SBC,RPi5_4GB_HEADER,1,Host Single-Board Computer Interface Header,Connector_PinHeader_2.54mm:PinHeader_2x20_P2.54mm_Vertical,edge
-J_STS_BUS,STS3215_BUS_14X,1,14x STS3215 Half-Duplex Serial Bus Header,Connector_PinHeader_2.54mm:PinHeader_1x03_P2.54mm_Vertical,edge
-R1_SDA,4.7k,1,I2C SDA External Pull-Up to 3V3_PICO,Resistor_SMD:R_0603_1608Metric,edge
-R2_SCL,4.7k,1,I2C SCL External Pull-Up to 3V3_PICO,Resistor_SMD:R_0603_1608Metric,edge
-R3_FOOT_L,10k,1,Left Foot Switch E9 External Pull-Up to 3V3_PICO,Resistor_SMD:R_0603_1608Metric,edge
-R4_FOOT_R,10k,1,Right Foot Switch E9 External Pull-Up to 3V3_PICO,Resistor_SMD:R_0603_1608Metric,edge
-R5_ESTOP_PU,10k,1,E-Stop Sense E9 External Pull-Up to 3V3_PICO,Resistor_SMD:R_0603_1608Metric,edge
-R6_LED,330,1,Fault LED Current-Limiting Resistor,Resistor_SMD:R_0603_1608Metric,edge
-SW_ESTOP,ESTOP_LATCH_20A_DC,1,Hardware Latching E-Stop Switch (2S Servo Rail Only),Switch_Toggle:SW_SPST_PanelMount,edge
-SW_ESTOP_AUX,ESTOP_AUX_SENSE,1,E-Stop Read-Only Auxiliary Contact to Pico 2,Connector_PinHeader_2.54mm:PinHeader_1x02_P2.54mm_Vertical,edge
-U_ANT_BEC,5V_3A_ANT_BEC,1,Post-E-Stop 5V Antenna Servo BEC,Module:BEC_5V_3A,edge
-U_BNO085,BNO085_IMU,1,BNO085 9-DoF IMU Breakout,Module:BNO085_Breakout,edge
-U_PICO2,RPi_Pico_2_RP2350,1,Raspberry Pi Pico 2 (RP2350) Sensor & Antenna Coprocessor,Module:RPi_Pico_2,edge
-U_SBC_BUCK,5V_5A_BUCK,1,Pre-E-Stop 5V SBC Buck Converter,Module:Buck_5V_Module,edge
-U_USBTTL,USB_TTL_STS3215,1,SBC USB-TTL Half-Duplex STS3215 Adapter (Never Pico 2),Module:USB_TTL_HalfDuplex,edge
+Reference,Value,Quantity,Description,Footprint,SKU,MPN,LCSC,Assembly
+C_ANT_BST,100nF,1,ANT buck bootstrap capacitor,Capacitor_SMD:C_0603_1608Metric,edge,,C14663,smt
+C_ANT_HF,100nF,1,ANT buck input HF bypass,Capacitor_SMD:C_0603_1608Metric,edge,,C14663,smt
+C_ANT_IN,22uF,1,ANT buck input capacitor,Capacitor_SMD:C_0805_2012Metric,edge,,C45783,smt
+C_ANT_OUT1,22uF,1,ANT buck output capacitor,Capacitor_SMD:C_0805_2012Metric,edge,,C45783,smt
+C_ANT_OUT2,22uF,1,ANT buck output capacitor,Capacitor_SMD:C_0805_2012Metric,edge,,C45783,smt
+C_HOLD_1,1000uF_16V,1,Edge 2S buck input holdup capacitor,Capacitor_SMD:CP_Elec_10x10.5,edge,RVT1C102M1010,C3359,smt
+C_HOLD_2,1000uF_16V,1,Edge 2S buck input holdup capacitor,Capacitor_SMD:CP_Elec_10x10.5,edge,RVT1C102M1010,C3359,smt
+C_HOLD_3,1000uF_16V,1,Edge 2S buck input holdup capacitor,Capacitor_SMD:CP_Elec_10x10.5,edge,RVT1C102M1010,C3359,smt
+C_HOLD_4,1000uF_16V,1,Edge 2S buck input holdup capacitor,Capacitor_SMD:CP_Elec_10x10.5,edge,RVT1C102M1010,C3359,smt
+C_HOLD_5,1000uF_16V,1,Edge 2S buck input holdup capacitor,Capacitor_SMD:CP_Elec_10x10.5,edge,RVT1C102M1010,C3359,smt
+C_HOLD_6,1000uF_16V,1,Edge 2S buck input holdup capacitor,Capacitor_SMD:CP_Elec_10x10.5,edge,RVT1C102M1010,C3359,smt
+C_HOLD_7,1000uF_16V,1,Edge 2S buck input holdup capacitor,Capacitor_SMD:CP_Elec_10x10.5,edge,RVT1C102M1010,C3359,smt
+C_IMU,100nF,1,IMU supply bypass,Capacitor_SMD:C_0603_1608Metric,edge,,C14663,smt
+C_OR_VCAP,100nF,1,Ideal diode charge-pump capacitor,Capacitor_SMD:C_0603_1608Metric,edge,,C14663,smt
+C_RXGATE,100nF,1,Receive gate bypass,Capacitor_SMD:C_0603_1608Metric,edge,,C14663,smt
+C_SBC_BST,100nF,1,SBC buck bootstrap capacitor,Capacitor_SMD:C_0603_1608Metric,edge,,C14663,smt
+C_SBC_COMP,10nF,1,SBC buck compensation capacitor,Capacitor_SMD:C_0603_1608Metric,edge,,C57112,smt
+C_SBC_HF,100nF,1,SBC buck input HF bypass,Capacitor_SMD:C_0603_1608Metric,edge,,C14663,smt
+C_SBC_IN,22uF,1,SBC buck input capacitor,Capacitor_SMD:C_0805_2012Metric,edge,,C45783,smt
+C_SBC_OUT1,22uF,1,SBC buck output capacitor,Capacitor_SMD:C_0805_2012Metric,edge,,C45783,smt
+C_SBC_OUT2,22uF,1,SBC buck output capacitor,Capacitor_SMD:C_0805_2012Metric,edge,,C45783,smt
+C_SBC_OUT3,22uF,1,SBC buck output capacitor,Capacitor_SMD:C_0805_2012Metric,edge,,C45783,smt
+C_SBC_SS,10nF,1,SBC buck soft-start capacitor,Capacitor_SMD:C_0603_1608Metric,edge,,C57112,smt
+C_TXDRV,100nF,1,Transmit buffer bypass,Capacitor_SMD:C_0603_1608Metric,edge,,C14663,smt
+C_USB,1uF,1,5V_USB bulk capacitor,Capacitor_SMD:C_0603_1608Metric,edge,,C15849,smt
+C_V3,100nF,1,CH343P V3 regulator capacitor,Capacitor_SMD:C_0603_1608Metric,edge,,C14663,smt
+C_VDD5,100nF,1,CH343P VDD5 bypass,Capacitor_SMD:C_0603_1608Metric,edge,,C14663,smt
+D_K,M7,1,Relay coil flyback diode,Diode_SMD:D_SMA,edge,M7,C95872,smt
+D_VSYS,B5819W,1,DEV-1: Pico VSYS back-feed blocking Schottky,Diode_SMD:D_SOD-123,edge,B5819W,C8598,smt
+D_ZRP,BZT52C12,1,12 V gate clamp for Q_RP,Diode_SMD:D_SOD-123,edge,BZT52C12,C173429,smt
+F_ANT,3A,1,Antenna BEC fuse,Fuse:Fuse_Littelfuse-NANO2-451_453,edge,0451003.MRL,C13982,smt
+F_COIL,500mA_PTC,1,"E-stop loop PTC, 0.50 A hold / 1.00 A trip",Fuse:Fuse_1206_3216Metric,edge,SMD1206P050TF,C106264,smt
+F_MAIN,25A,1,Main battery mini blade fuse,Fuse:Fuseholder_Blade_Mini_Keystone_3568,edge,,,tht
+F_SBC,7A,1,SBC buck and holdup feed fuse,Fuse:Fuse_Littelfuse-NANO2-451_453,edge,0451007.MRL,C99548,smt
+J_ANT_L,MG90S_L,1,Left antenna MG90S servo header,Connector_PinHeader_2.54mm:PinHeader_1x03_P2.54mm_Vertical,edge,,,tht
+J_ANT_R,MG90S_R,1,Right antenna MG90S servo header,Connector_PinHeader_2.54mm:PinHeader_1x03_P2.54mm_Vertical,edge,,,tht
+J_BATT,XT60_2S_LIPO,1,2S LiPo XT60 battery input,Connector_AMASS:AMASS_XT60-M_1x02_P7.20mm_Vertical,edge,XT60-M,,tht
+J_ESTOP,ESTOP_TETHER_4P,1,Latching E-stop tether: NC coil loop plus NO aux sense,Connector_JST:JST_XH_B4B-XH-A_1x04_P2.50mm_Vertical,edge,,,tht
+J_FOOT_L,FOOT_SW_L,1,Left foot contact switch connector,Connector_JST:JST_PH_B2B-PH-K_1x02_P2.00mm_Vertical,edge,,,tht
+J_FOOT_R,FOOT_SW_R,1,Right foot contact switch connector,Connector_JST:JST_PH_B2B-PH-K_1x02_P2.00mm_Vertical,edge,,,tht
+J_SBC_PWR,SBC_5V,1,SBC 5 V power connector,Connector_Molex:Molex_Micro-Fit_3.0_43650-0400_1x04_P3.00mm_Horizontal,edge,,,tht
+J_SBC_UART,SBC_UART,1,SBC UART connector to Pico 2,Connector_JST:JST_PH_B3B-PH-K_1x03_P2.00mm_Vertical,edge,,,tht
+J_STS_H,STS3215_BUS,1,STS3215 bus: neck and head chain,Connector_JST:JST_XH_S3B-XH-A_1x03_P2.50mm_Horizontal,edge,,,tht
+J_STS_L,STS3215_BUS,1,STS3215 bus: left leg chain,Connector_JST:JST_XH_S3B-XH-A_1x03_P2.50mm_Horizontal,edge,,,tht
+J_STS_R,STS3215_BUS,1,STS3215 bus: right leg chain,Connector_JST:JST_XH_S3B-XH-A_1x03_P2.50mm_Horizontal,edge,,,tht
+J_USB,USB_C,1,USB-C 16P to the SBC,Connector_USB:USB_C_Receptacle_HRO_TYPE-C-31-M-12,edge,TYPE-C-31-M-12,C5337088,smt
+K_ESTOP,HF161F/05-HT,1,"E-stop relay, 5 V 180 mA coil, 30 A DC contact (est.)",Relay_THT:Relay_SPST_Hongfa_HF161F_30A,edge,HF161F/05-HT,,tht
+L_ANT,3.3uH,1,3.3 uH 8.5 A / 9.5 A sat buck inductor,Inductor_SMD:L_Changjiang_FXL0630,edge,FXL0630-3R3-M,C167219,smt
+L_SBC,3.3uH,1,3.3 uH 8.5 A / 9.5 A sat buck inductor,Inductor_SMD:L_Changjiang_FXL0630,edge,FXL0630-3R3-M,C167219,smt
+Q_OR,AON6354,1,"N-FET ideal diode pass element, 30 V",Package_TO_SOT_SMD:TDSON-8-1,edge,AON6354,C404363,smt
+Q_RP,AON6407,1,"P-FET reverse-polarity protection, -30 V",Package_TO_SOT_SMD:TDSON-8-1,edge,AON6407,C7603355,smt
+R1_SDA,4.7k,1,I2C_SDA external pull-up to 3V3_PICO,Resistor_SMD:R_0603_1608Metric,edge,,C23162,smt
+R2_SCL,4.7k,1,I2C_SCL external pull-up to 3V3_PICO,Resistor_SMD:R_0603_1608Metric,edge,,C23162,smt
+R3_FOOT_L,10k,1,FOOT_SW_L external pull-up to 3V3_PICO,Resistor_SMD:R_0603_1608Metric,edge,,C25804,smt
+R4_FOOT_R,10k,1,FOOT_SW_R external pull-up to 3V3_PICO,Resistor_SMD:R_0603_1608Metric,edge,,C25804,smt
+R5_ESTOP_PU,10k,1,ESTOP_SENSE external pull-up to 3V3_PICO,Resistor_SMD:R_0603_1608Metric,edge,,C25804,smt
+R_ANT_EN,10k,1,ANT buck enable divider top to VIN,Resistor_SMD:R_0603_1608Metric,edge,,C25804,smt
+R_ANT_EN_B,10k,1,ANT buck enable divider bottom to GND,Resistor_SMD:R_0603_1608Metric,edge,,C25804,smt
+R_CC1,5.1k,1,USB-C CC1 device pull-down,Resistor_SMD:R_0603_1608Metric,edge,,C23186,smt
+R_CC2,5.1k,1,USB-C CC2 device pull-down,Resistor_SMD:R_0603_1608Metric,edge,,C23186,smt
+R_FB_ANT_B,10k,1,ANT feedback divider bottom,Resistor_SMD:R_0603_1608Metric,edge,,C25804,smt
+R_FB_ANT_T,75k,1,ANT feedback divider top,Resistor_SMD:R_0603_1608Metric,edge,,C23242,smt
+R_FB_SBC_B,10k,1,SBC feedback divider bottom,Resistor_SMD:R_0603_1608Metric,edge,,C25804,smt
+R_FB_SBC_T,53.6k,1,SBC feedback divider top,Resistor_SMD:R_0603_1608Metric,edge,,C2930115,smt
+R_RPG,10k,1,Q_RP gate pull-down,Resistor_SMD:R_0603_1608Metric,edge,,C25804,smt
+R_RXD,10k,1,RXD idle-high pull-up while the gate is off,Resistor_SMD:R_0603_1608Metric,edge,,C25804,smt
+R_SBC_COMP,10k,1,SBC buck compensation resistor,Resistor_SMD:R_0603_1608Metric,edge,,C25804,smt
+R_SBC_EN,10k,1,SBC buck enable divider top to VIN,Resistor_SMD:R_0603_1608Metric,edge,,C25804,smt
+R_SBC_EN_B,4.7k,1,SBC buck enable divider bottom to GND,Resistor_SMD:R_0603_1608Metric,edge,,C23162,smt
+R_SBC_PG,100k,1,SBC buck power-good pull-up to 5V_SBC,Resistor_SMD:R_0603_1608Metric,edge,,C25803,smt
+R_SBC_RT,100k,1,SBC buck switching frequency resistor,Resistor_SMD:R_0603_1608Metric,edge,,C25803,smt
+R_STS_PU,10k,1,STS_DATA idle-high pull-up,Resistor_SMD:R_0603_1608Metric,edge,,C25804,smt
+R_TNOW,4.7k,1,TNOW strap: half-duplex TX-active mode,Resistor_SMD:R_0603_1608Metric,edge,,C23162,smt
+U_ANT_BEC,SY8113B,1,4.5-18 V to 5.10 V 3 A >90%-duty synchronous buck,Package_TO_SOT_SMD:TSOT-23-6,edge,SY8113BADC,C78989,smt
+U_BNO085,BNO085_IMU,1,BNO085 9-DoF IMU breakout,Connector_PinHeader_2.54mm:PinHeader_1x06_P2.54mm_Vertical,edge,Adafruit 4754,,kit
+U_ESD,USBLC6-2SC6,1,USB data ESD protection,Package_TO_SOT_SMD:SOT-23-6,edge,USBLC6-2SC6,C7519,smt
+U_OR,LM74700,1,Ideal diode controller for SBC holdup reverse isolation,Package_TO_SOT_SMD:SOT-23-6,edge,LM74700QDBVRQ1,C2941042,smt
+U_PICO2,RPi_Pico_2_RP2350,1,Raspberry Pi Pico 2 sensor and antenna coprocessor,Module:RaspberryPi_Pico_Common_THT,edge,,,kit
+U_RXGATE,74LVC1G125,1,STS bus receive gate (/OE = TNOW),Package_TO_SOT_SMD:SOT-23-5,edge,SN74LVC1G125DBVR,C12046,smt
+U_SBC_BUCK,TPS54620,1,4.5-17 V to 5.09 V 6 A 98%-duty synchronous buck,Package_DFN_QFN:Texas_S-PVQFN-N14_EP2.05x2.05mm,edge,TPS54620RGYR,C29438,smt
+U_TXDRV,74AHCT1G126,1,STS bus transmit buffer (OE = TNOW),Package_TO_SOT_SMD:SOT-23-5,edge,SN74AHCT1G126DBVR,C163712,smt
+U_USBTTL,CH343P,1,USB to UART bridge with TNOW direction output,Package_DFN_QFN:QFN-16-1EP_3x3mm_P0.5mm_EP1.7x1.7mm,edge,CH343P,C2846043,smt

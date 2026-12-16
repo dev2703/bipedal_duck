@@ -1,7 +1,9 @@
+# SPDX-License-Identifier: Apache-2.0
 """Power budget, wire-drop, fuse sizing, Edge holdup, and safety/E9 validation (Slice 4)."""
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from typing import Any
 
 from . import spec
@@ -20,14 +22,14 @@ AWG_ROUNDTRIP_OHM_PER_M: dict[int, float] = {
 # Safety / derating thresholds (documented est. design rules).
 MAX_WIRE_DROP_FRAC = 0.05
 MIN_FUSE_CONT_HEADROOM = 1.25  # 80% continuous fuse derating rule.
-EDGE_HOLDUP_V1 = 6.6
-EDGE_HOLDUP_V2 = 5.5
+EDGE_HOLDUP_V1 = 6.6  # Low 2S LiPo pack floor before inrush sag (est.).
+EDGE_HOLDUP_V2 = 5.5  # Min buck input above TPS54620RGYR dropout (est.).
+EDGE_ORING_DROP_V = 0.02  # LM74700QDBVRQ1 + AON6354 ideal diode drop @ 4.7 A (est.).
+EDGE_BUCK_DROPOUT_V = 5.37  # TPS54620RGYR min Vin @ 5.1 V, 4.68 A, 98% duty (est.).
 EDGE_HOLDUP_TARGET_MS = 1.5  # Servo-inrush sag holdup window (est.).
 EDGE_HOLDUP_TARGET_S = EDGE_HOLDUP_TARGET_MS / 1000.0
-EDGE_BUCK_EFFICIENCY = 0.90
-EDGE_HOLDUP_INSTALLED_UF = 2 * 3_300.0  # C_HOLDUP_1 + C_HOLDUP_2 (2x 3300 uF 16V low-ESR est.).
-EDGE_HOLDUP_CAP_VALUE = "3300uF_16V"
-EDGE_HOLDUP_FOOTPRINT = "Capacitor_THT:CP_Radial_D12.5mm_P5.00mm"
+EDGE_BUCK_EFFICIENCY = 0.90  # TPS54620RGYR datasheet est. at 7.4 V -> 5.1 V, 4.7 A.
+EDGE_HOLDUP_INSTALLED_UF = spec.HOLDUP_CAP_COUNT * spec.HOLDUP_CAP_UF
 
 _ESTOP_SWITCHED_RAILS = frozenset({"2S_SERVO", "5V_ANTENNA_BEC"})
 _PRE_ESTOP_RAILS = frozenset({"2S_BATT", "5V_SBC", "3V3_PICO"})
@@ -49,8 +51,13 @@ def copper_roundtrip_ohm_per_m(awg: int) -> float:
 
 def wire_drop_v(rail: Rail) -> float:
     """Return round-trip peak wire voltage drop (V) for the given rail."""
-    r_total = copper_roundtrip_ohm_per_m(rail.wire_awg) * rail.wire_len_m
-    return rail.load_peak_a * r_total
+    return rail.load_peak_a * (copper_roundtrip_ohm_per_m(rail.wire_awg) * rail.wire_len_m)
+
+
+def _holdup_dv2(v_start: float, v_end: float) -> float:
+    if v_start <= v_end or v_end < 0.0:
+        raise ValueError(f"Invalid holdup voltage window: {v_start} V -> {v_end} V")
+    return v_start**2 - v_end**2
 
 
 def holdup_capacitance_uf(
@@ -62,10 +69,7 @@ def holdup_capacitance_uf(
     """Compute required holdup capacitance in uF: C = 2 * P * t / (V1^2 - V2^2)."""
     if power_w <= 0.0 or hold_time_s <= 0.0:
         raise ValueError("power_w and hold_time_s must be positive")
-    if v_start <= v_end or v_end < 0.0:
-        raise ValueError(f"Invalid holdup voltage window: {v_start} V -> {v_end} V")
-    c_farads = (2.0 * power_w * hold_time_s) / (v_start**2 - v_end**2)
-    return c_farads * 1e6
+    return (2.0 * power_w * hold_time_s) / _holdup_dv2(v_start, v_end) * 1e6
 
 
 def holdup_time_s(
@@ -77,18 +81,15 @@ def holdup_time_s(
     """Compute holdup time (s) provided by capacitance_uf at power_w from v_start to v_end."""
     if capacitance_uf < 0.0 or power_w <= 0.0:
         raise ValueError("capacitance_uf must be >= 0 and power_w > 0")
-    if v_start <= v_end or v_end < 0.0:
-        raise ValueError(f"Invalid holdup voltage window: {v_start} V -> {v_end} V")
-    c_farads = capacitance_uf * 1e-6
-    return 0.5 * c_farads * (v_start**2 - v_end**2) / power_w
+    return 0.5 * (capacitance_uf * 1e-6) * _holdup_dv2(v_start, v_end) / power_w
 
 
 def _edge_holdup_metrics(rails: dict[str, Rail]) -> dict[str, float]:
     sbc = rails["5V_SBC"]
-    p_load_peak_w = sbc.nominal_v * sbc.load_peak_a
-    p_buck_in_peak_w = p_load_peak_w / EDGE_BUCK_EFFICIENCY
-    req_uf = holdup_capacitance_uf(p_buck_in_peak_w, EDGE_HOLDUP_TARGET_S)
-    achieved_s = holdup_time_s(EDGE_HOLDUP_INSTALLED_UF, p_buck_in_peak_w)
+    p_buck_in_peak_w = sbc.nominal_v * sbc.load_peak_a / EDGE_BUCK_EFFICIENCY
+    v_start = EDGE_HOLDUP_V1 - EDGE_ORING_DROP_V
+    req_uf = holdup_capacitance_uf(p_buck_in_peak_w, EDGE_HOLDUP_TARGET_S, v_start=v_start)
+    achieved_s = holdup_time_s(EDGE_HOLDUP_INSTALLED_UF, p_buck_in_peak_w, v_start=v_start)
     return {
         "holdup_uF": round(req_uf, 1),
         "holdup_bank_uF": EDGE_HOLDUP_INSTALLED_UF,
@@ -101,54 +102,37 @@ def budget(sku: str) -> dict[str, Any]:
     """Compute parametric DC rail budget, wire drops, fuse margins, and Edge holdup sizing."""
     _check_sku(sku)
     rails = spec.RAILS[sku]
-    rail_summaries: dict[str, dict[str, Any]] = {}
+    summaries: dict[str, dict[str, Any]] = {}
 
     for name, rail in rails.items():
-        r_per_m = copper_roundtrip_ohm_per_m(rail.wire_awg)
-        r_total = r_per_m * rail.wire_len_m
-        v_drop = rail.load_peak_a * r_total
+        v_drop = wire_drop_v(rail)
         source_min_v = rail.min_v if rail.upstream is None else rails[rail.upstream].min_v
-        v_min_loaded = rail.min_v - v_drop
-        v_at_source_min_loaded = source_min_v - v_drop
-
-        rail_summaries[name] = {
-            "name": rail.name,
-            "nominal_v": rail.nominal_v,
-            "min_v": rail.min_v,
-            "max_v": rail.max_v,
-            "load_cont_a": rail.load_cont_a,
-            "load_peak_a": rail.load_peak_a,
+        summaries[name] = {
+            **rail._asdict(),
             "power_cont_w": round(rail.nominal_v * rail.load_cont_a, 3),
             "power_peak_w": round(rail.nominal_v * rail.load_peak_a, 3),
-            "upstream": rail.upstream,
-            "switched_by_estop": rail.switched_by_estop,
-            "wire_awg": rail.wire_awg,
-            "wire_len_m": rail.wire_len_m,
-            "wire_ohm_roundtrip": round(r_total, 6),
+            "wire_ohm_roundtrip": round(
+                copper_roundtrip_ohm_per_m(rail.wire_awg) * rail.wire_len_m, 6
+            ),
             "wire_drop_v": round(v_drop, 4),
-            "v_min_loaded": round(v_min_loaded, 4),
+            "v_min_loaded": round(rail.min_v - v_drop, 4),
             "source_min_v": source_min_v,
-            "v_at_source_min_loaded": round(v_at_source_min_loaded, 4),
-            "fuse_a": rail.fuse_a,
+            "v_at_source_min_loaded": round(source_min_v - v_drop, 4),
             "fuse_margin_cont": round(rail.fuse_a / rail.load_cont_a, 3),
             "fuse_margin_peak": round(rail.fuse_a / rail.load_peak_a, 3),
-            "notes": rail.notes,
         }
 
-    batt = rail_summaries["2S_BATT"]
-    if sku == "edge":
-        holdup = _edge_holdup_metrics(rails)
-    else:
-        holdup = {
-            "holdup_uF": 0.0,
-            "holdup_bank_uF": 0.0,
-            "holdup_ms_at_peak": 0.0,
-            "holdup_input_power_peak_w": 0.0,
-        }
-
+    batt = summaries["2S_BATT"]
+    holdup = (
+        _edge_holdup_metrics(rails)
+        if sku == "edge"
+        else dict.fromkeys(
+            ("holdup_uF", "holdup_bank_uF", "holdup_ms_at_peak", "holdup_input_power_peak_w"), 0.0
+        )
+    )
     return {
         "sku": sku,
-        "rails": rail_summaries,
+        "rails": summaries,
         "total_power_cont_w": batt["power_cont_w"],
         "total_power_peak_w": batt["power_peak_w"],
         **holdup,
@@ -173,159 +157,371 @@ def check_pull_resistor(
     """Validate RP2350 erratum E9 pull-up/pull-down and divider Thevenin constraints on a pin."""
     violations: list[Violation] = []
     max_pd = spec.RP2350_E9_MAX_PULLDOWN_OHMS
+    is_spec = isinstance(pin, PinSpec)
+    where = f"GP{pin.gpio} ({pin.net})" if is_spec else str(pin)
 
-    if isinstance(pin, PinSpec):
-        where = f"GP{pin.gpio} ({pin.net})"
-        eff_mode = pin.mode if mode is None else mode
-        eff_pull_to = pin.pull_to if pull_to is None else pull_to
-        eff_pull_ohms = pin.pull_ohms if pull_ohms is None else pull_ohms
-    else:
-        where = str(pin)
-        spec_pin = spec.PICO_PINS.get(pin)
-        if spec_pin is not None:
-            eff_mode = spec_pin.mode if mode is None else mode
-            eff_pull_to = spec_pin.pull_to if pull_to is None else pull_to
-            eff_pull_ohms = spec_pin.pull_ohms if pull_ohms is None else pull_ohms
-        else:
-            eff_mode = "input" if mode is None else mode
-            eff_pull_to = pull_to
-            eff_pull_ohms = pull_ohms
+    def _err(msg: str) -> None:
+        violations.append(Violation("rp2350_e9", where, msg))
 
-    # Explicit pull-down or divider checks (used both directly and by unit tests).
-    has_explicit_pd = False
+    def _check_pd(ohms: float, label: str, fmt: str = "") -> None:
+        if ohms <= 0:
+            _err(f"{label} resistance must be > 0, got {ohms}")
+        elif ohms > max_pd:
+            _err(f"{label} {ohms:{fmt}} ohm exceeds RP2350 E9 limit of {max_pd} ohm")
+
+    # Explicit pull-down or divider checks replace the pin-mode check below.
+    r_top, r_bot = divider_r_top_ohms, divider_r_bot_ohms
     if pulldown_ohms is not None:
-        has_explicit_pd = True
-        if pulldown_ohms <= 0:
-            violations.append(
-                Violation(
-                    "rp2350_e9",
-                    where,
-                    f"Pull-down resistance must be > 0, got {pulldown_ohms}",
-                )
-            )
-        elif pulldown_ohms > max_pd:
-            violations.append(
-                Violation(
-                    "rp2350_e9",
-                    where,
-                    f"Pull-down {pulldown_ohms} ohm exceeds RP2350 E9 limit of {max_pd} ohm",
-                )
-            )
-
+        _check_pd(pulldown_ohms, "Pull-down")
     if divider_thevenin_ohms is not None:
-        has_explicit_pd = True
-        if divider_thevenin_ohms <= 0:
-            violations.append(
-                Violation(
-                    "rp2350_e9",
-                    where,
-                    f"Divider Thevenin resistance must be > 0, got {divider_thevenin_ohms}",
-                )
-            )
-        elif divider_thevenin_ohms > max_pd:
-            violations.append(
-                Violation(
-                    "rp2350_e9",
-                    where,
-                    f"Divider Thevenin {divider_thevenin_ohms} ohm exceeds RP2350 E9 limit "
-                    f"of {max_pd} ohm",
-                )
-            )
-
-    if divider_r_top_ohms is not None or divider_r_bot_ohms is not None:
-        has_explicit_pd = True
-        if divider_r_top_ohms is None or divider_r_bot_ohms is None:
-            violations.append(
-                Violation(
-                    "rp2350_e9",
-                    where,
-                    "Both divider_r_top_ohms and divider_r_bot_ohms must be provided together",
-                )
-            )
-        elif divider_r_top_ohms <= 0 or divider_r_bot_ohms <= 0:
-            violations.append(
-                Violation("rp2350_e9", where, "Divider resistor values must be > 0 ohm")
-            )
+        _check_pd(divider_thevenin_ohms, "Divider Thevenin")
+    if r_top is not None or r_bot is not None:
+        if r_top is None or r_bot is None:
+            _err("Both divider_r_top_ohms and divider_r_bot_ohms must be provided together")
+        elif r_top <= 0 or r_bot <= 0:
+            _err("Divider resistor values must be > 0 ohm")
         else:
-            r_th = (divider_r_top_ohms * divider_r_bot_ohms) / (
-                divider_r_top_ohms + divider_r_bot_ohms
-            )
-            if r_th > max_pd:
-                violations.append(
-                    Violation(
-                        "rp2350_e9",
-                        where,
-                        f"Divider Thevenin {r_th:.1f} ohm exceeds RP2350 E9 limit of {max_pd} ohm",
-                    )
-                )
-
-    if has_explicit_pd:
+            _check_pd((r_top * r_bot) / (r_top + r_bot), "Divider Thevenin", ".1f")
+    if any(v is not None for v in (pulldown_ohms, divider_thevenin_ohms, r_top, r_bot)):
         return violations
 
-    if eff_mode in _INPUT_E9_MODES:
-        if eff_pull_ohms is None or eff_pull_to is None:
-            violations.append(
-                Violation(
-                    "rp2350_e9",
-                    where,
-                    f"RP2350 E9 requires external pull resistor on {eff_mode} pin",
-                )
-            )
-            return violations
+    known = pin if is_spec else spec.PICO_PINS.get(pin)
+    if known is not None:
+        mode = known.mode if mode is None else mode
+        pull_to = known.pull_to if pull_to is None else pull_to
+        pull_ohms = known.pull_ohms if pull_ohms is None else pull_ohms
+    elif mode is None:
+        mode = "input"
 
-        if eff_pull_ohms <= 0:
-            violations.append(
-                Violation("rp2350_e9", where, f"Pull resistor must be > 0 ohm, got {eff_pull_ohms}")
-            )
-            return violations
-
-        if eff_pull_to == "GND":
-            if eff_pull_ohms > max_pd:
-                violations.append(
-                    Violation(
-                        "rp2350_e9",
-                        where,
-                        f"Pull-down {eff_pull_ohms} ohm to GND exceeds RP2350 E9 limit "
-                        f"of {max_pd} ohm",
-                    )
-                )
-        elif eff_pull_to != "3V3_PICO":
-            violations.append(
-                Violation(
-                    "rp2350_e9",
-                    where,
-                    f"External pull target must be '3V3_PICO' or 'GND', got {eff_pull_to!r}",
-                )
-            )
-
+    if mode not in _INPUT_E9_MODES:
+        return violations
+    if pull_ohms is None or pull_to is None:
+        _err(f"RP2350 E9 requires external pull resistor on {mode} pin")
+    elif pull_ohms <= 0:
+        _err(f"Pull resistor must be > 0 ohm, got {pull_ohms}")
+    elif pull_to == "GND":
+        if pull_ohms > max_pd:
+            _err(f"Pull-down {pull_ohms} ohm to GND exceeds RP2350 E9 limit of {max_pd} ohm")
+    elif pull_to != "3V3_PICO":
+        _err(f"External pull target must be '3V3_PICO' or 'GND', got {pull_to!r}")
     return violations
 
 
 def _validate_estop_rails(rails: dict[str, Rail]) -> list[Violation]:
     violations: list[Violation] = []
-    for rail_name in sorted(_ESTOP_SWITCHED_RAILS):
-        if rail_name not in rails:
-            violations.append(Violation("estop_rail", rail_name, "Missing E-stop switched rail"))
-        elif not rails[rail_name].switched_by_estop:
-            violations.append(
-                Violation(
-                    "estop_rail",
-                    rail_name,
-                    f"{rail_name} must have switched_by_estop=True",
-                )
-            )
+    for switched, names, missing, wrong in (
+        (True, _ESTOP_SWITCHED_RAILS, "Missing E-stop switched rail",
+         "{} must have switched_by_estop=True"),
+        (False, _PRE_ESTOP_RAILS, "Missing pre-E-stop rail",
+         "{} must stay pre-E-stop (switched_by_estop=False)"),
+    ):
+        for name in sorted(names):
+            if name not in rails:
+                violations.append(Violation("estop_rail", name, missing))
+            elif bool(rails[name].switched_by_estop) is not switched:
+                violations.append(Violation("estop_rail", name, wrong.format(name)))
+    return violations
 
-    for rail_name in sorted(_PRE_ESTOP_RAILS):
-        if rail_name not in rails:
-            violations.append(Violation("estop_rail", rail_name, "Missing pre-E-stop rail"))
-        elif rails[rail_name].switched_by_estop:
-            violations.append(
-                Violation(
-                    "estop_rail",
-                    rail_name,
-                    f"{rail_name} must stay pre-E-stop (switched_by_estop=False)",
-                )
-            )
+
+_STS_BRIDGES = frozenset({"U_USBTTL", "U_TXDRV", "U_RXGATE", "U_ESD"})
+_USB_DATA_REFS = frozenset({"J_USB", "U_ESD", "U_USBTTL"})
+_USB_POWER_REFS = frozenset({"J_USB", "U_ESD", "U_USBTTL", "U_TXDRV", "U_RXGATE", "PWR_5V_USB"})
+# Parts with no DC path between their own pins (PWR_* flags and C_* capacitors likewise).
+_OPEN_REFS = _STS_BRIDGES | {
+    "J_BATT", "J_STS_L", "J_STS_R", "J_STS_H", "J_STS_L2", "J_STS_R2", "J_ANT_L", "J_ANT_R",
+    "J_SBC_PWR", "J_SBC_UART", "J_FOOT_L", "J_FOOT_R", "J_USB", "U_PICO2", "U_BNO085", "U_OR",
+}
+# Switches, regulators and the E-stop tether conduct between these pin pairs only.
+_DC_PAIRS: dict[str, tuple[set[str], ...]] = {
+    "K_ESTOP": ({"COM", "NO"},),
+    "Q_RP": ({"D", "S"},),
+    "Q_OR": ({"S", "D"},),
+    "U_SBC_BUCK": ({"VIN", "PH"},),
+    "U_ANT_BEC": ({"VIN", "SW"},),
+    "J_ESTOP": ({"NC_IN", "NC_OUT"}, {"AUX_NO", "AUX_GND"}),
+}
+# Pins that may appear on one net only: pin -> (rule, home net).
+_STS_HOMES = {
+    "VCC": ("estop_netlist", "2S_SERVO"),
+    "DATA": ("sts_bus_isolation", "STS_DATA"),
+    "GND": ("estop_netlist", "GND"),
+}
+_HOME_PINS = {
+    "K_ESTOP.COM": ("estop_netlist", "2S_PROTECTED"),
+    "K_ESTOP.NO": ("estop_netlist", "2S_SERVO"),
+    "K_ESTOP.COIL+": ("estop_coil", "ESTOP_COIL"),
+    "K_ESTOP.COIL-": ("estop_coil", "GND"),
+    "J_ESTOP.NC_IN": ("estop_coil", "ESTOP_LOOP_5V"),
+    "J_ESTOP.NC_OUT": ("estop_coil", "ESTOP_COIL"),
+    "J_ESTOP.AUX_NO": ("estop_coil", "ESTOP_SENSE"),
+    "J_ESTOP.AUX_GND": ("estop_coil", "GND"),
+    "J_ANT_L.VCC": ("estop_netlist", "5V_ANTENNA_BEC"),
+    "J_ANT_R.VCC": ("estop_netlist", "5V_ANTENNA_BEC"),
+}
+# Polarity and pinout straps: rule -> {net: pins that must be on it}.
+_STRAPS: dict[str, dict[str, tuple[str, ...]]] = {
+    "pico_pinout": {
+        "5V_SBC": ("D_VSYS.A",),
+        "VSYS": ("D_VSYS.K", "U_PICO2.VSYS"),
+        "3V3_PICO": ("U_BNO085.VCC",),
+        "GND": ("U_BNO085.GND", "J_SBC_UART.GND"),
+        "I2C_SDA": ("U_BNO085.SDA",),
+        "I2C_SCL": ("U_BNO085.SCL",),
+        "PICO_UART_TX": ("J_SBC_UART.UART_RX",),
+        "PICO_UART_RX": ("J_SBC_UART.UART_TX",),
+    },
+    "reverse_polarity": {"5V_SBC": ("J_SBC_PWR.5V",), "GND": ("J_SBC_PWR.GND",)},
+    "sts_bus_isolation": {
+        "TNOW": ("U_USBTTL.TNOW", "U_TXDRV.OE", "U_RXGATE.OE_N"),
+        "USB_TXD": ("U_USBTTL.TXD", "U_TXDRV.A"),
+        "USB_RXD": ("U_USBTTL.RXD", "U_RXGATE.Y"),
+    },
+}
+
+
+def _ref(pin: str) -> str:
+    return pin.split(".", 1)[0]
+
+
+def _series(a: str, b: str) -> bool:
+    """True if DC can pass between two pins of one part; unknown refs count as jumpers."""
+    ref = _ref(a)
+    if ref in _DC_PAIRS:
+        return {a.split(".", 1)[1], b.split(".", 1)[1]} in _DC_PAIRS[ref]
+    return ref not in _OPEN_REFS and not ref.startswith(("PWR_", "C_"))
+
+
+def _bridge(a: str, b: str) -> bool:
+    """True if a signal can cross a part: USB-TTL bridge chips and any passive."""
+    return _ref(a) in _STS_BRIDGES or _ref(a)[0] in "RCLDF"
+
+
+def _reach(
+    nets: dict[str, tuple[str, ...]],
+    start: str,
+    conducts: Callable[[str, str], bool],
+    stop: frozenset[str] = frozenset({"GND"}),
+    cut: str = "",
+) -> set[str]:
+    """Return nets reachable from ``start`` through parts, never crossing ``stop`` or ``cut``."""
+    seen, todo = {start}, [start]
+    while todo:
+        for pin in nets.get(todo.pop(), ()):
+            if _ref(pin) == cut:
+                continue
+            for name, pins in nets.items():
+                if name in seen or name in stop:
+                    continue
+                # The same pin listed in two nets is a short between them.
+                if any(q == pin or (_ref(q) == _ref(pin) and conducts(pin, q)) for q in pins):
+                    seen.add(name)
+                    todo.append(name)
+    return seen
+
+
+def _on(nets: dict[str, tuple[str, ...]], predicate: Callable[[str], bool]) -> set[str]:
+    return {net for net, pins in nets.items() if any(predicate(p) for p in pins)}
+
+
+def _require(
+    nets: dict[str, tuple[str, ...]], rule: str, table: dict[str, tuple[str, ...]]
+) -> list[Violation]:
+    return [
+        Violation(rule, net, f"{net} missing {missing}")
+        for net, pins in table.items()
+        if (missing := sorted(set(pins) - set(nets.get(net, ()))))
+    ]
+
+
+def _only(
+    nets: dict[str, tuple[str, ...]], rule: str, net: str, allowed: set[str]
+) -> list[Violation]:
+    if (actual := set(nets.get(net, ()))) == allowed:
+        return []
+    msg = f"{net} must connect only {sorted(allowed)}, got {sorted(actual)}"
+    return [Violation(rule, net, msg)]
+
+
+def _joins(nets: dict[str, tuple[str, ...]], rule: str, ref: str, net: str) -> list[Violation]:
+    """Check that the two-pin part ``ref`` sits between ``net`` and GND."""
+    found = sorted(_on(nets, lambda p: _ref(p) == ref))
+    if found == sorted((net, "GND")):
+        return []
+    return [Violation(rule, net, f"{ref} must join {net} to GND, got {found}")]
+
+
+def _check_home_pins(nets: dict[str, tuple[str, ...]]) -> list[Violation]:
+    violations: list[Violation] = []
+    for net, pins in nets.items():
+        for pin in pins:
+            ref, name = pin.split(".", 1)
+            home = _STS_HOMES.get(name) if ref.startswith("J_STS_") else _HOME_PINS.get(pin)
+            if home and net != home[1]:
+                msg = f"{pin} appears on forbidden net {net!r}"
+                violations.append(Violation(home[0], net, msg))
+    return violations
+
+
+def _check_spare_headers() -> list[Violation]:
+    """Unpopulated spare STS headers are still copper on the shared board: check BOARD_NETS."""
+    violations: list[Violation] = []
+    for ref in ("J_STS_L2", "J_STS_R2"):
+        for name, (rule, home) in _STS_HOMES.items():
+            pin = f"{ref}.{name}"
+            found = sorted(n for n, pins in spec.BOARD_NETS.items() if pin in pins)
+            if found != [home]:
+                msg = f"{pin} must be wired to {home!r} only, got {found}"
+                violations.append(Violation(rule, home, msg))
+    return violations
+
+
+def _check_estop_path(nets: dict[str, tuple[str, ...]]) -> list[Violation]:
+    """(a) Servo power reaches the battery only through F_MAIN, Q_RP and the K_ESTOP contact."""
+    violations = _require(nets, "estop_netlist", {
+        "2S_BATT": ("J_BATT.1", "F_MAIN.1"),
+        "2S_FUSED": ("F_MAIN.2",),
+        "2S_PROTECTED": ("K_ESTOP.COM",),
+        "2S_SERVO": ("K_ESTOP.NO", "F_ANT.1", "J_STS_L.VCC", "J_STS_R.VCC", "J_STS_H.VCC"),
+        "2S_ANT_FUSED": ("F_ANT.2", "U_ANT_BEC.VIN"),
+    })
+    for ref in ("F_MAIN", "Q_RP", "K_ESTOP"):
+        if "2S_BATT" in _reach(nets, "2S_SERVO", _series, cut=ref):
+            msg = f"2S_SERVO reaches 2S_BATT around {ref}"
+            violations.append(Violation("estop_netlist", "2S_SERVO", msg))
+    return violations
+
+
+def _check_antenna(nets: dict[str, tuple[str, ...]]) -> list[Violation]:
+    """Antenna power comes only from its own BEC, downstream of the K_ESTOP contact."""
+    rail = "5V_ANTENNA_BEC"
+    violations = _require(nets, "estop_netlist", {rail: ("L_ANT.2", "J_ANT_L.VCC", "J_ANT_R.VCC")})
+    # Cutting the BEC for the 5V_SBC check keeps its legitimate 2S input path out of the walk.
+    for source, cut in (("2S_BATT", "K_ESTOP"), ("5V_SBC", "U_ANT_BEC")):
+        if source in _reach(nets, rail, _series, cut=cut):
+            msg = f"{rail} reaches {source} around {cut}"
+            violations.append(Violation("estop_netlist", rail, msg))
+    return violations
+
+
+def _check_estop_coil(nets: dict[str, tuple[str, ...]]) -> list[Violation]:
+    """(b) The coil is fed only by 5V_SBC -> F_COIL -> J_ESTOP, with D_K reverse-biased."""
+    return [
+        *_require(nets, "estop_coil", {
+            "5V_SBC": ("F_COIL.1",),
+            "GND": ("K_ESTOP.COIL-", "D_K.A", "J_ESTOP.AUX_GND"),
+            "ESTOP_SENSE": ("J_ESTOP.AUX_NO",),
+        }),
+        *_only(nets, "estop_coil", "ESTOP_LOOP_5V", {"F_COIL.2", "J_ESTOP.NC_IN"}),
+        *_only(nets, "estop_coil", "ESTOP_COIL", {"J_ESTOP.NC_OUT", "K_ESTOP.COIL+", "D_K.K"}),
+    ]
+
+
+def _check_pico_isolation(nets: dict[str, tuple[str, ...]]) -> list[Violation]:
+    """(c) No Pico pin on any 2S, coil, relay, ORing or reverse-polarity net."""
+    hot = _on(nets, lambda p: _ref(p) in ("K_ESTOP", "Q_RP", "Q_OR", "U_OR")) - {"GND"}
+    hot |= {n for n in nets if n.startswith("2S_") or n in ("ESTOP_COIL", "ESTOP_LOOP_5V")}
+    return [
+        Violation("estop_pico_isolation", net, f"U_PICO2 pin on E-stop/2S power net {net!r}")
+        for net in sorted(_on(nets, lambda p: _ref(p) == "U_PICO2") & hot)
+    ]
+
+
+def _check_sts_bus(nets: dict[str, tuple[str, ...]]) -> list[Violation]:
+    """(d) The STS bus stays on the SBC's USB bridge: nothing leads to the Pico 2 or SBC UART."""
+    rule = "sts_bus_isolation"
+    violations = _joins(nets, rule, "R_TNOW", "TNOW")
+    if "STS_DATA" not in nets:
+        violations.append(Violation(rule, "STS_DATA", "Missing STS_DATA net"))
+    else:
+        violations += _require(nets, rule, {
+            "STS_DATA": ("U_TXDRV.Y", "U_RXGATE.A", "J_STS_L.DATA", "J_STS_R.DATA",
+                         "J_STS_H.DATA"),
+        })
+        stop = frozenset(spec.POWER_NETS)
+        for net in sorted(_reach(nets, "STS_DATA", _bridge, stop=stop)):
+            if any(_ref(p) in ("U_PICO2", "J_SBC_UART") for p in nets[net]):
+                msg = f"STS_DATA reaches U_PICO2/J_SBC_UART via {net!r}"
+                violations.append(Violation(rule, net, msg))
+    for net in ("USB_DP", "USB_DM"):
+        refs = {_ref(p) for p in nets.get(net, ())}
+        if refs != _USB_DATA_REFS:
+            msg = f"{net} must reach only {sorted(_USB_DATA_REFS)}, got {sorted(refs)}"
+            violations.append(Violation(rule, net, msg))
+    return violations
+
+
+def _check_usb_power(nets: dict[str, tuple[str, ...]]) -> list[Violation]:
+    """(e) USB power never touches a robot power rail."""
+    robot = {n for n in nets if n.startswith("2S_")}
+    robot |= {"5V_SBC", "5V_ANTENNA_BEC", "3V3_PICO", "VSYS"}
+    return [
+        *(
+            Violation("usb_isolation", net, f"5V_USB has a conductive path to {net!r}")
+            for net in sorted(_reach(nets, "5V_USB", _series) & robot)
+        ),
+        *(
+            Violation("usb_isolation", "5V_USB", f"Non-USB pin {pin} on 5V_USB")
+            for pin in nets.get("5V_USB", ())
+            if _ref(pin) not in _USB_POWER_REFS and not _ref(pin).startswith("C_")
+        ),
+    ]
+
+
+def _check_sbc_feed(sku: str, nets: dict[str, tuple[str, ...]]) -> list[Violation]:
+    """(f) Both SKUs feed the SBC buck via F_SBC + ideal diode; only Edge fits the holdup bank."""
+    rule = "edge_holdup"
+    violations = _require(nets, rule, {
+        "2S_BATT": ("F_SBC.1",),
+        "2S_SBC_FUSED": ("F_SBC.2", "Q_OR.S", "U_OR.ANODE", "U_OR.EN"),
+        "2S_SBC_HOLDUP": ("Q_OR.D", "U_OR.CATHODE", "U_SBC_BUCK.VIN"),
+        "OR_GATE": ("U_OR.GATE", "Q_OR.G"),
+        "GND": ("U_OR.GND",),
+    })
+    for net in sorted(_on(nets, lambda p: p == "U_SBC_BUCK.VIN")):
+        for ref in ("F_SBC", "Q_OR"):
+            if "2S_BATT" in _reach(nets, net, _series, cut=ref):
+                msg = f"U_SBC_BUCK.VIN reaches 2S_BATT around {ref}"
+                violations.append(Violation(rule, net, msg))
+    if sku == "edge":
+        return violations + _require(nets, rule, {
+            "2S_SBC_HOLDUP": tuple(f"{ref}.1" for ref in spec.HOLDUP_REFS),
+            "GND": tuple(f"{ref}.2" for ref in spec.HOLDUP_REFS),
+        })
+    return violations + [
+        Violation(rule, net, f"Base must not populate holdup caps (found on {net!r})")
+        for net in sorted(_on(nets, lambda p: _ref(p) in spec.HOLDUP_REFS))
+    ]
+
+
+def _check_reverse_polarity(nets: dict[str, tuple[str, ...]]) -> list[Violation]:
+    """(g) Reverse-polarity FET orientation and gate network."""
+    return [
+        *_require(nets, "reverse_polarity", {
+            "2S_FUSED": ("Q_RP.D",),
+            "2S_PROTECTED": ("Q_RP.S", "D_ZRP.K"),
+            "RP_GATE": ("Q_RP.G", "D_ZRP.A"),
+        }),
+        *_joins(nets, "reverse_polarity", "R_RPG", "RP_GATE"),
+    ]
+
+
+def _check_pico_pinout(
+    nets: dict[str, tuple[str, ...]], pico_pins: dict[str, PinSpec]
+) -> list[Violation]:
+    """Pico 2 GPIOs land on their nets, and each E9 pull-up is a real resistor to 3V3_PICO."""
+    violations: list[Violation] = []
+    pulled = {_ref(p) for p in nets.get("3V3_PICO", ()) if p.startswith("R")}
+    for key, pin in pico_pins.items():
+        if pin.net in spec.ONBOARD_NETS:  # On-board-only nets never reach the carrier.
+            continue
+        gp = f"U_PICO2.GP{pin.gpio}"
+        if gp not in nets.get(pin.net, ()):
+            msg = f"{key} ({gp}) missing from net {pin.net!r}"
+            violations.append(Violation("pico_pinout", pin.net, msg))
+        needs_pull = pin.pull_ohms is not None and pin.pull_to == "3V3_PICO"
+        if needs_pull and not pulled & {_ref(p) for p in nets.get(pin.net, ())}:
+            msg = f"{key} ({gp}) has no pull-up resistor from {pin.net!r} to 3V3_PICO"
+            violations.append(Violation("pico_pinout", pin.net, msg))
     return violations
 
 
@@ -334,232 +530,69 @@ def _validate_netlist_safety(
     nets: dict[str, tuple[str, ...]],
     pico_pins: dict[str, PinSpec],
 ) -> list[Violation]:
-    violations: list[Violation] = []
-    pico_gpio_nets = {p.net for p in pico_pins.values()}
-
-    # 1. SW_ESTOP placement: strictly on 2S_PROTECTED and 2S_SERVO.
-    allowed_sw_nets = {"2S_PROTECTED", "2S_SERVO"}
-    sw_estop_nets_seen: set[str] = set()
-    for net_name, pins in nets.items():
-        pin_set = set(pins)
-        has_sw_estop = any(p.startswith("SW_ESTOP.") for p in pin_set)
-        if has_sw_estop:
-            sw_estop_nets_seen.add(net_name)
-            if net_name not in allowed_sw_nets:
-                violations.append(
-                    Violation(
-                        "estop_netlist",
-                        net_name,
-                        f"SW_ESTOP appears on forbidden net {net_name!r}",
-                    )
-                )
-
-    for required_net in sorted(allowed_sw_nets):
-        if required_net not in sw_estop_nets_seen:
-            violations.append(
-                Violation(
-                    "estop_netlist",
-                    required_net,
-                    f"SW_ESTOP missing from required 2S E-stop net {required_net!r}",
-                )
-            )
-
-    # 2. No Pico GPIO net connects to SW_ESTOP, 2S_SERVO, or 2S_PROTECTED.
-    servo_power_pins = {"SW_ESTOP.1", "SW_ESTOP.2", "J_STS_BUS.VCC", "U_ANT_BEC.VIN"}
-    for net_name, pins in nets.items():
-        pin_set = set(pins)
-        has_pico_gpio = any(p.startswith("U_PICO2.GP") for p in pin_set)
-        if net_name in pico_gpio_nets or has_pico_gpio:
-            forbidden = pin_set & servo_power_pins
-            if forbidden or net_name in allowed_sw_nets:
-                violations.append(
-                    Violation(
-                        "estop_pico_isolation",
-                        net_name,
-                        f"Pico GPIO net {net_name!r} touches E-stop/2S servo power: "
-                        f"{sorted(forbidden) or net_name}",
-                    )
-                )
-
-    # 3. STS_DATA isolation: strictly U_USBTTL.DATA and J_STS_BUS.DATA, never U_PICO2.
-    sts_expected = {"U_USBTTL.DATA", "J_STS_BUS.DATA"}
-    if "STS_DATA" not in nets:
-        violations.append(Violation("sts_bus_isolation", "STS_DATA", "Missing STS_DATA net"))
-    else:
-        sts_actual = set(nets["STS_DATA"])
-        if sts_actual != sts_expected:
-            violations.append(
-                Violation(
-                    "sts_bus_isolation",
-                    "STS_DATA",
-                    f"STS_DATA must connect only {sorted(sts_expected)}, got {sorted(sts_actual)}",
-                )
-            )
-    for net_name, pins in nets.items():
-        pin_set = set(pins)
-        if any(p.startswith("U_PICO2.") for p in pin_set) and (
-            "J_STS_BUS.DATA" in pin_set or "U_USBTTL.DATA" in pin_set
-        ):
-            violations.append(
-                Violation(
-                    "sts_bus_isolation",
-                    net_name,
-                    f"U_PICO2 shares net {net_name!r} with STS3215 half-duplex DATA",
-                )
-            )
-
-    # 4. Edge SKU holdup caps isolated behind F_SBC + D_SBC_OR on 2S_SBC_HOLDUP / GND.
-    if sku == "edge":
-        isolated_pins = ("C_HOLDUP_1.1", "C_HOLDUP_2.1", "U_SBC_BUCK.VIN")
-        for forbidden_net in ("2S_BATT", "2S_SERVO"):
-            direct = [p for p in isolated_pins if p in nets.get(forbidden_net, ())]
-            if direct:
-                violations.append(
-                    Violation(
-                        "edge_holdup",
-                        forbidden_net,
-                        f"Holdup/SBC feed pins {direct} must not connect directly to "
-                        f"{forbidden_net}; route through F_SBC and D_SBC_OR",
-                    )
-                )
-        if "F_SBC.1" not in nets.get("2S_BATT", ()):
-            violations.append(
-                Violation("edge_holdup", "2S_BATT", "F_SBC.1 missing from Edge 2S_BATT net")
-            )
-        fused_pins = set(nets.get("2S_SBC_FUSED", ()))
-        if not {"F_SBC.2", "D_SBC_OR.A"} <= fused_pins:
-            violations.append(
-                Violation(
-                    "edge_holdup",
-                    "2S_SBC_FUSED",
-                    "Edge 2S_SBC_FUSED must connect F_SBC.2 and D_SBC_OR.A",
-                )
-            )
-        holdup_pins = set(nets.get("2S_SBC_HOLDUP", ()))
-        required_holdup = {"D_SBC_OR.K", *isolated_pins}
-        missing_holdup = sorted(required_holdup - holdup_pins)
-        if missing_holdup:
-            violations.append(
-                Violation(
-                    "edge_holdup",
-                    "2S_SBC_HOLDUP",
-                    f"Edge 2S_SBC_HOLDUP missing {missing_holdup}",
-                )
-            )
-        for cap in ("C_HOLDUP_1", "C_HOLDUP_2"):
-            if f"{cap}.2" not in nets.get("GND", ()):
-                violations.append(
-                    Violation("edge_holdup", "GND", f"{cap}.2 missing from Edge GND net")
-                )
-
-    # 5. Pico 2 pinout-to-netlist consistency.
-    for pin_key, pin in pico_pins.items():
-        expected_pin = f"U_PICO2.GP{pin.gpio}"
-        if pin.net not in nets or expected_pin not in nets[pin.net]:
-            violations.append(
-                Violation(
-                    "pico_pinout",
-                    pin.net,
-                    f"{pin_key} ({expected_pin}) missing from net {pin.net!r}",
-                )
-            )
-
-    return violations
+    return [
+        *_check_home_pins(nets),
+        *_check_estop_path(nets),
+        *_check_antenna(nets),
+        *_check_estop_coil(nets),
+        *_check_pico_isolation(nets),
+        *_check_sts_bus(nets),
+        *_check_usb_power(nets),
+        *_check_sbc_feed(sku, nets),
+        *_check_reverse_polarity(nets),
+        *(v for rule, table in _STRAPS.items() for v in _require(nets, rule, table)),
+        *_check_pico_pinout(nets, pico_pins),
+    ]
 
 
 def _validate_rail_margins(sku: str, rails: dict[str, Rail]) -> list[Violation]:
     violations: list[Violation] = []
+
+    def err(rule: str, where: str, msg: str) -> None:
+        violations.append(Violation(rule, where, msg))
+
     for name, rail in rails.items():
         if rail.wire_awg not in AWG_ROUNDTRIP_OHM_PER_M:
-            violations.append(
-                Violation("wire_awg", name, f"Unsupported wire gauge {rail.wire_awg} AWG")
-            )
+            err("wire_awg", name, f"Unsupported wire gauge {rail.wire_awg} AWG")
             continue
 
         drop = wire_drop_v(rail)
         loaded_min = rail.min_v - drop
         nominal_loaded = rail.nominal_v - drop
         if loaded_min <= 0.0:
-            violations.append(
-                Violation(
-                    "wire_drop",
-                    name,
-                    f"Loaded min voltage {loaded_min:.3f} V <= 0 V (drop {drop:.3f} V)",
-                )
-            )
+            err("wire_drop", name, f"Loaded min voltage {loaded_min:.3f} V <= 0 V "
+                f"(drop {drop:.3f} V)")
         elif drop > MAX_WIRE_DROP_FRAC * rail.nominal_v or nominal_loaded < rail.min_v:
-            violations.append(
-                Violation(
-                    "wire_drop",
-                    name,
-                    f"Peak wire drop {drop:.3f} V pushes nominal loaded {nominal_loaded:.3f} V "
-                    f"below {rail.min_v:.2f} V min",
-                )
-            )
+            err("wire_drop", name, f"Peak wire drop {drop:.3f} V pushes nominal loaded "
+                f"{nominal_loaded:.3f} V below {rail.min_v:.2f} V min")
 
         if rail.upstream is not None:
-            if rail.upstream not in rails:
-                violations.append(
-                    Violation("rail_upstream", name, f"Unknown upstream rail {rail.upstream!r}")
-                )
-            else:
-                up = rails[rail.upstream]
-                if up.min_v < rail.min_v:
-                    violations.append(
-                        Violation(
-                            "rail_headroom",
-                            name,
-                            f"Upstream {up.name} min_v ({up.min_v} V) < "
-                            f"{name} min_v ({rail.min_v} V)",
-                        )
-                    )
-                elif (up.min_v - drop) < rail.min_v:
-                    violations.append(
-                        Violation(
-                            "rail_headroom",
-                            name,
-                            f"Upstream {up.name} min_v ({up.min_v} V) minus drop ({drop:.3f} V) "
-                            f"< {name} min_v ({rail.min_v} V)",
-                        )
-                    )
-                elif (
-                    rail.nominal_v == up.nominal_v
-                    and up.wire_awg in AWG_ROUNDTRIP_OHM_PER_M
-                    and (up.min_v - wire_drop_v(up)) < rail.min_v
-                ):
-                    violations.append(
-                        Violation(
-                            "rail_headroom",
-                            name,
-                            f"Upstream {up.name} loaded min < {name} min_v ({rail.min_v} V)",
-                        )
-                    )
+            up = rails.get(rail.upstream)
+            if up is None:
+                err("rail_upstream", name, f"Unknown upstream rail {rail.upstream!r}")
+            elif up.min_v < rail.min_v:
+                err("rail_headroom", name, f"Upstream {up.name} min_v ({up.min_v} V) < "
+                    f"{name} min_v ({rail.min_v} V)")
+            elif (up.min_v - drop) < rail.min_v:
+                err("rail_headroom", name, f"Upstream {up.name} min_v ({up.min_v} V) minus drop "
+                    f"({drop:.3f} V) < {name} min_v ({rail.min_v} V)")
+            elif (
+                rail.nominal_v == up.nominal_v
+                and up.wire_awg in AWG_ROUNDTRIP_OHM_PER_M
+                and (up.min_v - wire_drop_v(up)) < rail.min_v
+            ):
+                err("rail_headroom", name,
+                    f"Upstream {up.name} loaded min < {name} min_v ({rail.min_v} V)")
 
         if rail.load_cont_a >= rail.fuse_a:
-            violations.append(
-                Violation(
-                    "fuse_sizing",
-                    name,
-                    f"Continuous current {rail.load_cont_a} A >= fuse {rail.fuse_a} A",
-                )
-            )
+            err("fuse_sizing", name,
+                f"Continuous current {rail.load_cont_a} A >= fuse {rail.fuse_a} A")
         elif rail.fuse_a < MIN_FUSE_CONT_HEADROOM * rail.load_cont_a:
-            violations.append(
-                Violation(
-                    "fuse_sizing",
-                    name,
-                    f"Fuse {rail.fuse_a} A lacks 1.25x continuous margin over {rail.load_cont_a} A",
-                )
-            )
-
+            err("fuse_sizing", name,
+                f"Fuse {rail.fuse_a} A lacks 1.25x continuous margin over {rail.load_cont_a} A")
         if rail.load_peak_a > rail.fuse_a:
-            violations.append(
-                Violation(
-                    "fuse_sizing",
-                    name,
-                    f"Peak current {rail.load_peak_a} A exceeds fuse rating {rail.fuse_a} A",
-                )
-            )
+            err("fuse_sizing", name,
+                f"Peak current {rail.load_peak_a} A exceeds fuse rating {rail.fuse_a} A")
 
     for parent_name, parent in rails.items():
         children = [r for r in rails.values() if r.upstream == parent_name]
@@ -572,27 +605,23 @@ def _validate_rail_margins(sku: str, rails: dict[str, Rail]) -> list[Violation]:
             for c in children
         )
         if parent.load_peak_a < required_peak_a:
-            violations.append(
-                Violation(
-                    "rail_power_budget",
-                    parent_name,
-                    f"{parent_name} load_peak_a ({parent.load_peak_a:.2f} A) < "
-                    f"downstream peak demand ({required_peak_a:.2f} A) at {parent.min_v:.2f} V min",
-                )
-            )
+            err("rail_power_budget", parent_name,
+                f"{parent_name} load_peak_a ({parent.load_peak_a:.2f} A) < downstream peak "
+                f"demand ({required_peak_a:.2f} A) at {parent.min_v:.2f} V min")
+
+    servo = rails.get("2S_SERVO")
+    if servo is not None and servo.load_peak_a > spec.ESTOP_RELAY_MAX_A:
+        err("estop_relay", "2S_SERVO", f"Peak current {servo.load_peak_a} A exceeds K_ESTOP "
+            f"{spec.ESTOP_RELAY_MAX_A:g} A contact rating")
 
     if sku == "edge":
-        metrics = _edge_holdup_metrics(rails)
-        if metrics["holdup_ms_at_peak"] < EDGE_HOLDUP_TARGET_MS:
-            violations.append(
-                Violation(
-                    "edge_holdup",
-                    "2S_SBC_HOLDUP",
-                    f"Edge holdup time {metrics['holdup_ms_at_peak']} ms < "
-                    f"{EDGE_HOLDUP_TARGET_MS:.1f} ms target",
-                )
-            )
-
+        if EDGE_HOLDUP_V2 < EDGE_BUCK_DROPOUT_V:
+            err("edge_holdup", "2S_SBC_HOLDUP", f"Holdup floor {EDGE_HOLDUP_V2} V is below the "
+                f"{EDGE_BUCK_DROPOUT_V} V buck dropout")
+        hold_ms = _edge_holdup_metrics(rails)["holdup_ms_at_peak"]
+        if hold_ms < EDGE_HOLDUP_TARGET_MS:
+            err("edge_holdup", "2S_SBC_HOLDUP",
+                f"Edge holdup time {hold_ms} ms < {EDGE_HOLDUP_TARGET_MS:.1f} ms target")
     return violations
 
 
@@ -605,15 +634,18 @@ def validate(
 ) -> list[Violation]:
     """Run electrical, E-stop, STS isolation, RP2350 E9, and margin checks for a SKU."""
     _check_sku(sku)
-    eff_rails = spec.RAILS[sku] if rails is None else rails
-    eff_nets = spec.NETS[sku] if nets is None else nets
-    eff_pins = spec.PICO_PINS if pico_pins is None else pico_pins
-
-    violations: list[Violation] = []
-    violations.extend(_validate_estop_rails(eff_rails))
-    violations.extend(_validate_netlist_safety(sku, eff_nets, eff_pins))
-    for pin_key, pin_spec in eff_pins.items():
-        for v in check_pull_resistor(pin_spec):
-            violations.append(Violation(v.rule, f"{pin_key}: {v.where}", v.msg))
-    violations.extend(_validate_rail_margins(sku, eff_rails))
-    return violations
+    rails = spec.RAILS[sku] if rails is None else rails
+    spare = _check_spare_headers() if nets is None else []
+    nets = spec.NETS[sku] if nets is None else nets
+    pico_pins = spec.PICO_PINS if pico_pins is None else pico_pins
+    return [
+        *_validate_estop_rails(rails),
+        *spare,
+        *_validate_netlist_safety(sku, nets, pico_pins),
+        *(
+            Violation(v.rule, f"{key}: {v.where}", v.msg)
+            for key, pin in pico_pins.items()
+            for v in check_pull_resistor(pin)
+        ),
+        *_validate_rail_margins(sku, rails),
+    ]

@@ -227,7 +227,7 @@ def test_null_spec_is_constant(model: mujoco.MjModel) -> None:
     g = generate_gait(model, GaitSpec(step_height=0.0, sway_y=0.0))
     assert np.abs(g.qpos - g.qpos[0]).max() < 1e-12
     assert np.abs(g.foot_pos - g.foot_pos[0]).max() < 1e-12
-    assert np.all(g.qvel == 0.0)
+    assert np.abs(g.qvel).max() < 1e-12  # Linux libm leaves ~1e-14 IK noise
 
 
 def test_no_slip_in_stance(model: mujoco.MjModel) -> None:

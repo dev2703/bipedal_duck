@@ -6,7 +6,7 @@ from typing import Literal
 import mujoco
 import numpy as np
 
-from sim.duck import INIT_Z, RAMP_S, standing_targets
+from sim.duck import INIT_Z, standing_targets
 from sim.hal import (
     ANTENNA_JOINTS,
     HEAD_JOINTS,
@@ -15,6 +15,7 @@ from sim.hal import (
     Obs,
     SimHAL,
     pack_joints,
+    ramp_factor,
 )
 from sim.pid import JointPID
 
@@ -45,7 +46,7 @@ def solve_dare(
     tol: float = 1e-10,
 ) -> np.ndarray:
     """Solve discrete-time algebraic Riccati equation via doubling (SDA)."""
-    if a.ndim != 2 or b.ndim != 2 or q.ndim != 2 or r.ndim != 2:
+    if any(mat.ndim != 2 for mat in (a, b, q, r)):
         raise ValueError("DARE inputs must be 2D matrices")
     n, m = b.shape
     if n == 0 or m == 0 or a.shape != (n, n) or q.shape != (n, n) or r.shape != (m, m):
@@ -73,11 +74,6 @@ def solve_dare(
             return hk_next
         ak, gk, hk = ak_next, gk_next, hk_next
     raise ValueError("DARE solver did not converge")
-
-
-def ramp_factor(t: float) -> float:
-    """Linearly ramp from 0.0 to 1.0 over [0, RAMP_S]."""
-    return min(1.0, max(0.0, t) / RAMP_S)
 
 
 def foot_mid(data: mujoco.MjData, lf_id: int, rf_id: int) -> np.ndarray:
@@ -159,8 +155,7 @@ class StandingLQR:
         q_mat[:nv, :nv] = W_COM_POS * (jac_bal.T @ jac_bal) + np.diag(w_pos)
         q_mat[nv:, nv:] = W_COM_VEL * (jac_bal.T @ jac_bal) + np.diag(w_vel)
         act_stall = np.zeros(nu)
-        for j_i, aid in enumerate(eq.act_ids):
-            act_stall[aid] = STALL_ARR[j_i]
+        act_stall[eq.act_ids] = STALL_ARR
         r_mat = np.diag(R_SCALE / (act_stall**2))
 
         p_mat = solve_dare(a_mat, b_mat, q_mat, r_mat)
