@@ -286,12 +286,8 @@ _TORSO_CRADLE = _s(
     keepout=False,
 )
 
-
-def _zone_spec(name: str, group: ComponentGroup = "electronics") -> ComponentSpec:
-    """Build a ComponentSpec directly from ``CARRIER_ZONES[name]``."""
-    zone = CARRIER_ZONES[name]
-    return _box_spec(name, zone.mass_g, zone.x_mm, zone.y_mm, zone.z_mm, group)
-
+def _m(mm: tuple[float, float, float]) -> tuple[float, float, float]:
+    return (round(mm[0] * MM_TO_M, 6), round(mm[1] * MM_TO_M, 6), round(mm[2] * MM_TO_M, 6))
 
 def _lid_standoffs(z_bottom_mm: float) -> ComponentSpec:
     """Build SKU-specific M2.5 lid standoff spec spanning up to ``CARRIER_PCB_Z_BOTTOM_MM``."""

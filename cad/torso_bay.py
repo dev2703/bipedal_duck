@@ -21,7 +21,12 @@ from cad.params import (
     PI5_HOLES_TRUNK_MM,
     STANDOFF_HEIGHT_MM,
     STANDOFF_OD_MM,
-    ZERO2W_HOLES_TRUNK_MM,
+    TRAY_LIP_Z_MM,
+    TRAY_X_SPAN_MM,
+    TRAY_Y_INWARD_MM,
+    TRAY_Z_BOTTOM_MM,
+    WALL_THICK_MM,
+    ZERO2W_HOLE_SPAN_XY_MM,
 )
 
 PARENT_BODY = "trunk_assembly"
