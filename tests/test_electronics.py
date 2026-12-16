@@ -516,6 +516,29 @@ def test_validate_catches_insufficient_fuse_margin() -> None:
     assert "1.25x" in found[0].msg
 
 
+@pytest.mark.parametrize("sku", ["base", "edge"])
+def test_every_fused_rail_maps_to_a_real_fuse_part(sku: str) -> None:
+    for name, rail in spec.RAILS[sku].items():
+        ref = power_tree._RAIL_FUSE_REF[name]
+        assert rail.fuse_a > 0 and ref.startswith("F_")
+        assert ref in spec.BOARD_PARTS and any(
+            p.startswith(f"{ref}.") for pins in spec.NETS[sku].values() for p in pins
+        )
+
+
+@pytest.mark.parametrize("sku", ["base", "edge"])
+def test_validate_catches_rail_fuse_part_missing_from_netlist(sku: str) -> None:
+    nets = {n: tuple(p for p in pins if not p.startswith("F_SBC.")) for n, pins in
+            spec.NETS[sku].items()}
+    found = {(v.rule, v.where) for v in power_tree.validate(sku, nets=nets)}
+    assert {("fuse_part", "5V_SBC"), ("fuse_part", "3V3_PICO")} <= found
+
+
+def test_validate_catches_fused_rail_without_mapped_part() -> None:
+    rails = {**spec.RAILS["base"], "X": spec.RAILS["base"]["3V3_PICO"]._replace(name="X")}
+    assert ("fuse_part", "X") in _rules(power_tree.validate("base", rails=rails))
+
+
 def test_validate_catches_undersized_and_peak_blown_fuse() -> None:
     rails = _with_rail("base", "2S_SERVO", fuse_a=9.0)
     msgs = [v.msg for v in power_tree.validate("base", rails=rails) if v.rule == "fuse_sizing"]

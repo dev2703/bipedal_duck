@@ -33,6 +33,14 @@ EDGE_HOLDUP_INSTALLED_UF = spec.HOLDUP_CAP_COUNT * spec.HOLDUP_CAP_UF
 
 _ESTOP_SWITCHED_RAILS = frozenset({"2S_SERVO", "5V_ANTENNA_BEC"})
 _PRE_ESTOP_RAILS = frozenset({"2S_BATT", "5V_SBC", "3V3_PICO"})
+# Fuse part that protects each rail on its upstream path (3V3_PICO hangs off 5V_SBC, so F_SBC).
+_RAIL_FUSE_REF = {
+    "2S_BATT": "F_MAIN",
+    "2S_SERVO": "F_MAIN",
+    "5V_ANTENNA_BEC": "F_ANT",
+    "5V_SBC": "F_SBC",
+    "3V3_PICO": "F_SBC",
+}
 _INPUT_E9_MODES = frozenset({"input", "i2c_sda", "i2c_scl"})
 
 
@@ -545,6 +553,26 @@ def _validate_netlist_safety(
     ]
 
 
+def _check_rail_fuses(
+    rails: dict[str, Rail], nets: dict[str, tuple[str, ...]]
+) -> list[Violation]:
+    """Every rail with fuse_a > 0 maps to an F_* part that is actually wired into the netlist."""
+    placed = {_ref(p) for pins in nets.values() for p in pins}
+    violations: list[Violation] = []
+    for name, rail in rails.items():
+        if rail.fuse_a <= 0:
+            continue
+        ref = _RAIL_FUSE_REF.get(name)
+        if ref is None:
+            msg = f"fuse_a={rail.fuse_a} A but no F_* part is mapped to this rail"
+        elif ref not in placed:
+            msg = f"fuse_a={rail.fuse_a} A but {ref} is not in the netlist"
+        else:
+            continue
+        violations.append(Violation("fuse_part", name, msg))
+    return violations
+
+
 def _validate_rail_margins(sku: str, rails: dict[str, Rail]) -> list[Violation]:
     violations: list[Violation] = []
 
@@ -647,5 +675,6 @@ def validate(
             for key, pin in pico_pins.items()
             for v in check_pull_resistor(pin)
         ),
+        *_check_rail_fuses(rails, nets),
         *_validate_rail_margins(sku, rails),
     ]
