@@ -7,14 +7,15 @@ built the sim; HTTP handler threads only read cached state/frames and validate/e
 
 import json
 import math
+import re
 import threading
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 import numpy as np
 
-from sim.duck import RAMP_S, standing_targets
-from sim.hal import HEAD_JOINTS, JOINTS, SimHAL
+from sim.duck import standing_targets
+from sim.hal import HEAD_JOINTS, JOINTS, RAMP_S, SimHAL, require_real, require_vec
 from sim.head_act import GazeAgent, decim_steps, head_cmd_dict
 from sim.head_ai import (
     EXPRESSIONS,
@@ -34,28 +35,11 @@ MAX_BODY_BYTES = 4096
 GAZE_LIMIT_M = 3.0
 TORQUE_WINDOW = 500  # post-ramp physics steps (1 s at dt = 2 ms) for live peak/RMS telemetry
 INDEX_HTML = Path(__file__).with_name("index.html")
+REQUEST_TIMEOUT_S = 5.0  # per-connection socket timeout (a truncated body must not pin a thread)
+_LOCAL_HOST = re.compile(r"(localhost|127\.0\.0\.1|\[::1\])(:\d+)?", re.IGNORECASE)
 _COMMAND_KEYS = frozenset(
     {"mode", "expression", "paused", "estop", "reset_estop", "head_targets", "gaze_target"}
 )
-
-
-def _finite(value: object, name: str) -> float:
-    """Return `value` as a finite float; reject bools, strings, NaN/inf and overflow."""
-    if isinstance(value, bool) or not isinstance(value, int | float):
-        raise ValueError(f"{name} must be a finite number")
-    try:
-        out = float(value)
-    except OverflowError:
-        raise ValueError(f"{name} must be a finite number") from None
-    if not math.isfinite(out):
-        raise ValueError(f"{name} must be a finite number")
-    return out
-
-
-def _flag(payload: dict, key: str) -> bool:
-    if not isinstance(payload[key], bool):
-        raise ValueError(f"{key} must be a boolean")
-    return payload[key]
 
 
 class StudioSim:
@@ -166,17 +150,16 @@ class StudioSim:
         if unknown := payload.keys() - _COMMAND_KEYS:
             raise ValueError(f"Unknown command key(s): {sorted(unknown)}")
         out: dict = {}
-        if "mode" in payload:
-            if payload["mode"] not in MODES:
-                raise ValueError(f"Unknown mode; expected one of {MODES}")
-            out["mode"] = payload["mode"]
-        if "expression" in payload:
-            if payload["expression"] not in EXPRESSIONS:
-                raise ValueError(f"Unknown expression; expected one of {tuple(EXPRESSIONS)}")
-            out["expression"] = payload["expression"]
+        for key, allowed in (("mode", MODES), ("expression", EXPRESSIONS)):
+            if key in payload:
+                if payload[key] not in allowed:
+                    raise ValueError(f"Unknown {key}; expected one of {allowed}")
+                out[key] = payload[key]
         for key in ("paused", "estop", "reset_estop"):
             if key in payload:
-                out[key] = _flag(payload, key)
+                if not isinstance(payload[key], bool):
+                    raise ValueError(f"{key} must be a boolean")
+                out[key] = payload[key]
         if out.get("estop") and out.get("reset_estop"):
             raise ValueError("estop and reset_estop are mutually exclusive")
         if "head_targets" in payload:
@@ -184,13 +167,10 @@ class StudioSim:
             if not isinstance(raw, dict) or raw.keys() - set(HEAD_JOINTS):
                 raise ValueError(f"head_targets must be an object keyed by {HEAD_JOINTS}")
             out["head_targets"] = {
-                j: clamp(_finite(v, j), self._limits[j]) for j, v in raw.items()
+                j: clamp(require_real(v, j), self._limits[j]) for j, v in raw.items()
             }
         if "gaze_target" in payload:
-            raw = payload["gaze_target"]
-            if not isinstance(raw, list | tuple) or len(raw) != 3:
-                raise ValueError("gaze_target must be [x, y, z]")
-            xyz = tuple(_finite(v, "gaze_target") for v in raw)
+            xyz = tuple(require_vec(payload["gaze_target"], 3, "gaze_target").tolist())
             if any(abs(v) > GAZE_LIMIT_M for v in xyz):
                 raise ValueError(f"gaze_target coordinates must lie within +-{GAZE_LIMIT_M} m")
             out["gaze_target"] = xyz
@@ -238,36 +218,39 @@ class StudioSim:
                 return ox + h0 + h * scale, ground - v * scale
 
             (hx, hy), (tx, ty), (fx, fy) = px(head), px(tgt), px(head + 0.4 * fwd)
+            box = f'x="{ox}" y="20" width="300" height="270"'
+            start = f'x1="{hx:.1f}" y1="{hy:.1f}"'
             return (
-                f'<g><clipPath id="c{int(ox)}"><rect x="{ox}" y="20" width="300" height="270"/>'
-                f'</clipPath><rect x="{ox}" y="20" width="300" height="270" fill="#ffffff" '
-                f'stroke="#cbd5e1"/><text x="{ox + 8}" y="36" font-size="12">{title}</text>'
+                f'<g><clipPath id="c{int(ox)}"><rect {box}/></clipPath>'
+                f'<rect {box} fill="#ffffff" stroke="#cbd5e1"/>'
+                f'<text x="{ox + 8}" y="36" font-size="12">{title}</text>'
                 f'<g clip-path="url(#c{int(ox)})">'
-                f'<line x1="{hx:.1f}" y1="{hy:.1f}" x2="{tx:.1f}" y2="{ty:.1f}" stroke="#dc2626" '
+                f'<line {start} x2="{tx:.1f}" y2="{ty:.1f}" stroke="#dc2626" '
                 f'stroke-dasharray="4 3"/>'
                 f'<circle cx="{tx:.1f}" cy="{ty:.1f}" r="6" fill="#dc2626"/>'
-                f'<line x1="{hx:.1f}" y1="{hy:.1f}" x2="{fx:.1f}" y2="{fy:.1f}" stroke="#2563eb" '
-                f'stroke-width="3"/><circle cx="{hx:.1f}" cy="{hy:.1f}" r="6" fill="#d97706"/>'
-                f"</g></g>"
+                f'<line {start} x2="{fx:.1f}" y2="{fy:.1f}" stroke="#2563eb" stroke-width="3"/>'
+                f'<circle cx="{hx:.1f}" cy="{hy:.1f}" r="6" fill="#d97706"/></g></g>'
             )
 
         top = panel(10, 150, "Top view (forward = up, left = left)", lambda p: (-p[1], p[0]))
         side = panel(330, 40, "Side view (forward = right)", lambda p: (p[0], p[2]))
         stop = " | E-STOP LATCHED" if state["estop_latched"] else ""
-        lines = (
+        status = (
             f"mode={state['mode']} expr={state['expression']} t={state['t']:.2f}s "
-            f"paused={state['paused']}{stop}",
+            f"paused={state['paused']}{stop}"
+        )
+        telemetry = (
             f"peak {state['peak_pct']:.1f}% rms {state['rms_pct']:.1f}% | bearing az "
             f"{math.degrees(b['az']):+.1f} el {math.degrees(b['el']):+.1f} deg | "
-            + " ".join(f"{j}={q[j]:+.2f}" for j in HEAD_JOINTS),
+            + " ".join(f"{j}={q[j]:+.2f}" for j in HEAD_JOINTS)
         )
         return (
             '<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 640 340" width="640" '
             'height="340" font-family="sans-serif" fill="#0f172a">'
             '<rect width="640" height="340" fill="#f8fafc"/>'
             f"{top}{side}"
-            f'<text x="10" y="312" font-size="12">{lines[0]}</text>'
-            f'<text x="10" y="330" font-size="11">{lines[1]}</text></svg>'
+            f'<text x="10" y="312" font-size="12">{status}</text>'
+            f'<text x="10" y="330" font-size="11">{telemetry}</text></svg>'
         )
 
 
@@ -275,6 +258,18 @@ def make_server(sim: StudioSim, host: str = "127.0.0.1", port: int = 0) -> Threa
     """Build (not start) the HTTP server; `port=0` picks a free port (see `server_address`)."""
 
     class Handler(BaseHTTPRequestHandler):
+        timeout = REQUEST_TIMEOUT_S
+
+        def parse_request(self) -> bool:
+            """Reject non-local Host headers (DNS rebinding) before any route runs."""
+            if not super().parse_request():
+                return False
+            if not _LOCAL_HOST.fullmatch(self.headers.get("Host", "")):
+                self.close_connection = True
+                self._json(403, {"error": "Host must be localhost, 127.0.0.1 or [::1]"})
+                return False
+            return True
+
         def log_message(self, *_args) -> None:
             pass
 
@@ -289,22 +284,24 @@ def make_server(sim: StudioSim, host: str = "127.0.0.1", port: int = 0) -> Threa
         def _json(self, code: int, obj: dict) -> None:
             self._send(code, json.dumps(obj).encode())
 
-        def do_GET(self) -> None:
-            path = self.path.split("?", 1)[0]
-            if path == "/":
-                self._send(200, INDEX_HTML.read_bytes(), "text/html; charset=utf-8")
-            elif path == "/api/state":
-                self._json(200, sim.snapshot())
-            elif path == "/api/frame.png":
-                png = sim.frame_png()
-                if png is None:
-                    self._json(503, {"error": "camera unavailable"})
-                else:
-                    self._send(200, png, "image/png")
-            elif path == "/api/frame.svg":
-                self._send(200, sim.render_svg().encode(), "image/svg+xml")
+        def _frame_png(self) -> None:
+            if (png := sim.frame_png()) is None:
+                self._json(503, {"error": "camera unavailable"})
             else:
-                self._json(404, {"error": "not found"})
+                self._send(200, png, "image/png")
+
+        def _svg(self) -> None:
+            self._send(200, sim.render_svg().encode(), "image/svg+xml")
+
+        def do_GET(self) -> None:
+            routes = {
+                "/": lambda: self._send(200, INDEX_HTML.read_bytes(), "text/html; charset=utf-8"),
+                "/api/state": lambda: self._json(200, sim.snapshot()),
+                "/api/frame.png": self._frame_png,
+                "/api/frame.svg": self._svg,
+            }
+            path = self.path.split("?", 1)[0]
+            routes.get(path, lambda: self._json(404, {"error": "not found"}))()
 
         def do_POST(self) -> None:
             if self.path.split("?", 1)[0] != "/api/command":

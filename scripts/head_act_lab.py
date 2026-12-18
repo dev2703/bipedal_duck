@@ -88,13 +88,12 @@ def _expression_section() -> bool:
     print(EXPR_COLUMNS)
     print("-" * len(EXPR_COLUMNS))
     ok = True
-    for name in (*EXPRESSIONS, None):
-        res = _expression_rollout(name, mg90s_est=True)
-        print(_expression_row(name or "transition sweep", res, True))
-        ok &= res.passed
-    for name in (*EXPRESSIONS, None):
-        res = _expression_rollout(name, mg90s_est=False)
-        print(_expression_row(f"{name or 'transition sweep'} (est. off)", res, False))
+    for mg90s_est in (True, False):  # the est.-off pass is reported but never gates
+        for name in (*EXPRESSIONS, None):
+            res = _expression_rollout(name, mg90s_est=mg90s_est)
+            label = (name or "transition sweep") + ("" if mg90s_est else " (est. off)")
+            print(_expression_row(label, res, mg90s_est))
+            ok &= res.passed or not mg90s_est
     return ok
 
 
@@ -112,15 +111,15 @@ def _act_section() -> bool:
     act = evaluate_gaze(model, policy, max_err_deg=teacher.mean_err_deg + ACT_MARGIN_DEG)
     no_ens = evaluate_gaze(model, policy, ensemble=False)
     k1 = evaluate_gaze(model, ChunkPolicy.fit(demos, chunk_size=1))
-    teacher_ok, act_ok = teacher.passed, act.passed
 
     print(f"\n{ACT_COLUMNS}\n{'-' * len(ACT_COLUMNS)}")
     teacher_note = f"< {TEACHER_MAX_ERR_DEG:.0f} deg"
-    print(_act_row("Teacher (scripted P control)", teacher, teacher_ok, teacher_note))
-    print(_act_row("ACT Ensembled (K=10)", act, act_ok, f"<= teacher + {ACT_MARGIN_DEG:.0f} deg"))
+    act_note = f"<= teacher + {ACT_MARGIN_DEG:.0f} deg"
+    print(_act_row("Teacher (scripted P control)", teacher, teacher.passed, teacher_note))
+    print(_act_row("ACT Ensembled (K=10)", act, act.passed, act_note))
     print(_act_row("ACT No-Ensemble (K=10)", no_ens, no_ens.passed, "[non-gating]"))
     print(_act_row("ACT Chunk K=1", k1, k1.passed, "[non-gating]"))
-    return fit_ok and teacher_ok and act_ok
+    return fit_ok and teacher.passed and act.passed
 
 
 def run_lab() -> int:

@@ -17,28 +17,20 @@ from typing import NamedTuple
 import mujoco
 import numpy as np
 
-from sim.duck import RAMP_S, standing_targets
-from sim.hal import HEAD_JOINTS, Obs, SimHAL
+from sim.duck import standing_targets
+from sim.hal import HEAD_JOINTS, RAMP_S, Obs, SimHAL, require_real, require_vec
 from sim.head_ai import ANTENNA_ORDER, Bearing, clamp, set_target, target_bearing
 from sim.rollout import run_standing_rollout
 
 CONTROL_HZ = 50
 CHUNK_SIZE = 10
 ENSEMBLE_M = 0.1
-OBS_DIM = 8
-ACTION_DIM = len(HEAD_JOINTS)
+HEAD_OBS_DIM = 8
+HEAD_ACTION_DIM = len(HEAD_JOINTS)
 
 _TEACHER_GAIN = 0.85
 _NECK_PITCH_SHARE = 0.3
 _HEAD_PITCH_SHARE = 0.7
-
-
-def _head_limits(hal: SimHAL) -> dict[str, tuple[float, float]]:
-    return {j: hal.joint_limits(j) for j in HEAD_JOINTS}
-
-
-def _head_indices(hal: SimHAL) -> list[int]:
-    return [hal.index[j] for j in HEAD_JOINTS]
 
 
 def decim_steps(hal: SimHAL) -> int:
@@ -48,17 +40,11 @@ def decim_steps(hal: SimHAL) -> int:
 
 def head_cmd_dict(head_cmd: np.ndarray) -> dict[str, float]:
     """Map a 4-dim head command to HAL targets with both antennas held at zero."""
-    return {
-        **dict(zip(HEAD_JOINTS, np.asarray(head_cmd).tolist(), strict=True)),
-        ANTENNA_ORDER[0]: 0.0,
-        ANTENNA_ORDER[1]: 0.0,
-    }
+    head = dict(zip(HEAD_JOINTS, np.asarray(head_cmd).tolist(), strict=True))
+    return {**head, **dict.fromkeys(ANTENNA_ORDER, 0.0)}
 
 
-def _clamp_head(
-    cmd: np.ndarray,
-    limits: Mapping[str, tuple[float, float]],
-) -> np.ndarray:
+def _clamp_head(cmd: np.ndarray, limits: Mapping[str, tuple[float, float]]) -> np.ndarray:
     return np.array([clamp(float(cmd[i]), limits[j]) for i, j in enumerate(HEAD_JOINTS)])
 
 
@@ -68,13 +54,9 @@ def teacher_head_targets(
     limits: Mapping[str, tuple[float, float]],
 ) -> np.ndarray:
     """Proportional gaze controller on (az, el) with 0.3/0.7 neck/head pitch split."""
-    q = np.asarray(current_head, dtype=float)
-    if q.shape != (len(HEAD_JOINTS),) or not np.all(np.isfinite(q)):
-        raise ValueError(f"current_head must be finite shape (4,), got {q.shape}")
-    missing = [j for j in HEAD_JOINTS if j not in limits]
-    if missing:
+    q = require_vec(current_head, len(HEAD_JOINTS), "current_head")
+    if missing := [j for j in HEAD_JOINTS if j not in limits]:
         raise ValueError(f"limits missing head joints: {missing}")
-
     dpitch = _TEACHER_GAIN * float(bearing.el)
     raw = np.array(
         [
@@ -82,8 +64,7 @@ def teacher_head_targets(
             q[1] + _HEAD_PITCH_SHARE * dpitch,
             q[2] + _TEACHER_GAIN * float(bearing.az),
             0.0,
-        ],
-        dtype=float,
+        ]
     )
     return _clamp_head(raw, limits)
 
@@ -97,15 +78,11 @@ class DemoEpisode(NamedTuple):
 
 
 def _lissajous_target(rng: np.random.Generator):
-    ax = float(rng.uniform(0.04, 0.10))
-    ay = float(rng.uniform(0.16, 0.28))
-    az = float(rng.uniform(0.06, 0.14))
-    wx = float(rng.uniform(0.5, 1.3))
-    wy = float(rng.uniform(0.6, 1.5))
-    wz = float(rng.uniform(0.7, 1.6))
-    px = float(rng.uniform(0.0, 2.0 * math.pi))
-    py = float(rng.uniform(0.0, 2.0 * math.pi))
-    pz = float(rng.uniform(0.0, 2.0 * math.pi))
+    """Draw a seeded 3D Lissajous gaze-target trajectory xyz(t) in front of the duck."""
+    spans = ((0.04, 0.10), (0.16, 0.28), (0.06, 0.14), (0.5, 1.3), (0.6, 1.5), (0.7, 1.6))
+    ax, ay, az, wx, wy, wz, px, py, pz = (
+        float(rng.uniform(lo, hi)) for lo, hi in (*spans, *[(0.0, 2.0 * math.pi)] * 3)
+    )
     return lambda t: (
         0.65 + ax * math.sin(wx * t + px),
         ay * math.sin(wy * t + py),
@@ -123,8 +100,7 @@ def collect_demos(
     """Collect seeded 50 Hz teacher gaze demonstrations over Lissajous target trajectories."""
     if n_episodes < 1:
         raise ValueError(f"n_episodes must be >= 1, got {n_episodes}")
-    if duration_s <= 0.0:
-        raise ValueError(f"duration_s must be > 0, got {duration_s}")
+    duration_s = require_real(duration_s, "duration_s", gt=0.0)
 
     rng = np.random.default_rng(seed)
     n_steps = max(1, round(duration_s * CONTROL_HZ))
@@ -132,30 +108,23 @@ def collect_demos(
 
     for _ in range(n_episodes):
         hal = SimHAL(model)
-        limits = _head_limits(hal)
-        head_idx = _head_indices(hal)
+        head_idx = [hal.index[j] for j in HEAD_JOINTS]
         decim = decim_steps(hal)
         target_fn = _lissajous_target(rng)
-        agent = GazeAgent(limits)
+        agent = GazeAgent({j: hal.joint_limits(j) for j in HEAD_JOINTS})
+        ticks: list[tuple[np.ndarray, np.ndarray, tuple[float, float, float]]] = []
 
-        obs_buf = np.empty((n_steps, OBS_DIM), dtype=float)
-        act_buf = np.empty((n_steps, ACTION_DIM), dtype=float)
-        xyz_buf = np.empty((n_steps, 3), dtype=float)
-
-        for step in range(n_steps):
+        for _ in range(n_steps):
             sim_obs = hal.read_obs()
             xyz = target_fn(sim_obs.t)
             set_target(hal, xyz)
             head_cmd = agent(target_bearing(hal, rng), sim_obs.qpos[head_idx])
-            obs_buf[step] = agent.last_obs
-            act_buf[step] = head_cmd
-            xyz_buf[step] = xyz
-
+            ticks.append((agent.last_obs, head_cmd, xyz))
             cmd_dict = head_cmd_dict(head_cmd)
             for _ in range(decim):
                 hal.step(standing_targets(hal.read_obs().t, cmd_dict))
 
-        episodes.append(DemoEpisode(obs=obs_buf, actions=act_buf, targets_xyz=xyz_buf))
+        episodes.append(DemoEpisode(*(np.array(column) for column in zip(*ticks, strict=True))))
 
     return episodes
 
@@ -170,15 +139,14 @@ def temporal_ensemble(chunks: Sequence[np.ndarray], m: float = ENSEMBLE_M) -> np
     """
     if not chunks:
         raise ValueError("chunks must not be empty")
-    if not math.isfinite(m) or m < 0.0:
-        raise ValueError(f"m must be finite and >= 0, got {m}")
+    m = require_real(m, "m", lo=0.0)
     selected = np.asarray(
         [np.asarray(chunk, dtype=float)[i] for i, chunk in enumerate(chunks) if i < len(chunk)],
         dtype=float,
     )
     if selected.size == 0:
         raise ValueError("No valid chunk elements available for temporal ensembling")
-    weights = np.exp(-float(m) * np.arange(len(selected) - 1, -1, -1, dtype=float))
+    weights = np.exp(-m * np.arange(len(selected) - 1, -1, -1, dtype=float))
     weights /= weights.sum()
     return (weights[:, None] * selected).sum(axis=0)
 
@@ -201,8 +169,8 @@ class ChunkPolicy:
         """Fit closed-form ridge regression from 8-dim observations to action chunks."""
         if not demos:
             raise ValueError("demos must not be empty")
-        if chunk_size < 1:
-            raise ValueError(f"chunk_size must be >= 1, got {chunk_size}")
+        if isinstance(chunk_size, bool) or not isinstance(chunk_size, int) or chunk_size < 1:
+            raise ValueError(f"chunk_size must be an int >= 1, got {chunk_size!r}")
         if not math.isfinite(ridge) or ridge < 0.0:
             raise ValueError(f"ridge must be finite and >= 0, got {ridge}")
 
@@ -219,16 +187,25 @@ class ChunkPolicy:
         x_mat = np.asarray(x_rows, dtype=np.float64)
         y_mat = np.asarray(y_rows, dtype=np.float64)
         reg = np.diag([float(ridge)] * OBS_DIM + [1e-8])
+        if chunk_size < 1:
+            raise ValueError(f"chunk_size must be >= 1, got {chunk_size}")
+        ridge = require_real(ridge, "ridge", lo=0.0)
+        if short := [len(ep.obs) for ep in demos if len(ep.obs) < chunk_size]:
+            raise ValueError(f"Episode length {short[0]} < chunk_size {chunk_size}")
+
+        windows = [(ep, t) for ep in demos for t in range(len(ep.obs) - chunk_size + 1)]
+        x_mat = np.array([np.append(ep.obs[t], 1.0) for ep, t in windows], dtype=np.float64)
+        y_mat = np.array(
+            [ep.actions[t : t + chunk_size].reshape(-1) for ep, t in windows], dtype=np.float64
+        )
+        reg = np.diag([ridge] * HEAD_OBS_DIM + [1e-8])
         weights = np.linalg.solve(x_mat.T @ x_mat + reg, x_mat.T @ y_mat)
         return cls(weights=weights, chunk_size=chunk_size)
 
     def predict_chunk(self, obs8: np.ndarray) -> np.ndarray:
         """Predict an action chunk of shape (chunk_size, 4) from an 8-dim observation."""
-        vec = np.asarray(obs8, dtype=np.float64)
-        if vec.shape != (OBS_DIM,) or not np.all(np.isfinite(vec)):
-            raise ValueError(f"obs8 must be finite shape ({OBS_DIM},), got {vec.shape}")
-        feat = np.append(vec, 1.0)
-        return (feat @ self.W).reshape(self.chunk_size, ACTION_DIM)
+        feat = np.append(require_vec(obs8, HEAD_OBS_DIM, "obs8"), 1.0)
+        return (feat @ self.W).reshape(self.chunk_size, HEAD_ACTION_DIM)
 
 
 class GazeAgent:
@@ -301,20 +278,17 @@ def evaluate_gaze(
     `passed` is the standing-gate result, additionally requiring mean error <= `max_err_deg`
     when given.
     """
-    if duration_s <= 0.0:
-        raise ValueError(f"duration_s must be > 0, got {duration_s}")
-
+    duration_s = require_real(duration_s, "duration_s", gt=0.0)
     hal = SimHAL(model)
-    limits = _head_limits(hal)
-    head_idx = _head_indices(hal)
+    head_idx = [hal.index[j] for j in HEAD_JOINTS]
     decim = decim_steps(hal)
     rng = np.random.default_rng(seed)
     target_fn = _lissajous_target(rng)
-    agent = GazeAgent(limits, policy, ensemble=ensemble)
+    agent = GazeAgent({j: hal.joint_limits(j) for j in HEAD_JOINTS}, policy, ensemble=ensemble)
 
     measure_t = RAMP_S if duration_s > RAMP_S else 0.0
     errs_deg: list[float] = []
-    head_cmd = head_cmd_dict(np.zeros(ACTION_DIM))
+    head_cmd = head_cmd_dict(np.zeros(HEAD_ACTION_DIM))
     ticks = itertools.count()
 
     def _controller(targets: dict[str, float], obs: Obs, _dt: float) -> dict[str, float]:
@@ -330,13 +304,7 @@ def evaluate_gaze(
     mean_err_deg = float(np.mean(errs_deg)) if errs_deg else float("inf")
     passed = res.passed if max_err_deg is None else (res.passed and mean_err_deg <= max_err_deg)
     return EvalMetrics(
-        mean_err_deg=mean_err_deg,
-        peak_pct=res.peak_pct,
-        rms_pct=res.rms_pct,
-        fell=res.fell,
-        self_col=res.self_col,
-        warned=res.warned,
-        passed=passed,
+        mean_err_deg, res.peak_pct, res.rms_pct, res.fell, res.self_col, res.warned, passed
     )
 
 
@@ -348,6 +316,8 @@ def export_dataset(demos: Sequence[DemoEpisode], out_dir: str | Path) -> dict[st
     """
     if not demos:
         raise ValueError("demos must not be empty")
+    if any(len(ep.obs) == 0 or len(ep.obs) != len(ep.actions) for ep in demos):
+        raise ValueError("episodes must be non-empty with matching obs/actions")
     root = Path(out_dir)
     root.mkdir(parents=True, exist_ok=True)
 
@@ -360,6 +330,8 @@ def export_dataset(demos: Sequence[DemoEpisode], out_dir: str | Path) -> dict[st
 
     for ep_idx, ep in enumerate(demos):
         n = len(ep.obs)
+        if n == 0:
+            raise ValueError(f"episode {ep_idx} is empty")
         obs_list.append(np.asarray(ep.obs, dtype=np.float64))
         act_list.append(np.asarray(ep.actions, dtype=np.float64))
         ep_idx_list.append(np.full(n, ep_idx, dtype=np.int64))
@@ -370,27 +342,25 @@ def export_dataset(demos: Sequence[DemoEpisode], out_dir: str | Path) -> dict[st
         done[-1] = True
         done_list.append(done)
 
+    frames = [np.arange(len(ep.obs), dtype=np.int64) for ep in demos]
+    columns = {
+        "observation.state": [np.asarray(ep.obs, dtype=np.float64) for ep in demos],
+        "action": [np.asarray(ep.actions, dtype=np.float64) for ep in demos],
+        "episode_index": [np.full(len(f), i, dtype=np.int64) for i, f in enumerate(frames)],
+        "frame_index": frames,
+        "timestamp": [f.astype(np.float64) / float(CONTROL_HZ) for f in frames],
+        "next.done": [f == len(f) - 1 for f in frames],
+    }
     episodes_path = root / "episodes.npz"
-    np.savez(
-        episodes_path,
-        **{
-            "observation.state": np.concatenate(obs_list, axis=0),
-            "action": np.concatenate(act_list, axis=0),
-            "episode_index": np.concatenate(ep_idx_list, axis=0),
-            "frame_index": np.concatenate(frame_idx_list, axis=0),
-            "timestamp": np.concatenate(ts_list, axis=0),
-            "next.done": np.concatenate(done_list, axis=0),
-        },
-    )
+    np.savez(episodes_path, **{name: np.concatenate(parts) for name, parts in columns.items()})
 
-    total_frames = int(sum(len(ep.obs) for ep in demos))
     meta = {
         "fps": CONTROL_HZ,
         "total_episodes": len(demos),
-        "total_frames": total_frames,
+        "total_frames": sum(len(f) for f in frames),
         "features": {
-            "observation.state": {"shape": [OBS_DIM], "dtype": "float64"},
-            "action": {"shape": [ACTION_DIM], "dtype": "float64", "names": list(HEAD_JOINTS)},
+            "observation.state": {"shape": [HEAD_OBS_DIM], "dtype": "float64"},
+            "action": {"shape": [HEAD_ACTION_DIM], "dtype": "float64", "names": list(HEAD_JOINTS)},
             "next.done": {"shape": [1], "dtype": "bool"},
         },
         "policy_note": (

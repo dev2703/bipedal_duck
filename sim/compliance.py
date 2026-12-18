@@ -16,8 +16,10 @@ from sim.hal import (
     Obs,
     SimHAL,
     pack_joints,
+    ramp_factor,
+    require_real,
 )
-from sim.lqr import com_balance_jacobian, foot_mid, ramp_factor, settle
+from sim.lqr import com_balance_jacobian, foot_mid, settle
 from sim.rollout import Controller, Push
 
 LEG_JOINTS: tuple[str, ...] = tuple(
@@ -25,19 +27,6 @@ LEG_JOINTS: tuple[str, ...] = tuple(
 )
 _LEG_SET: frozenset[str] = frozenset(LEG_JOINTS)
 SUSTAINED_PUSH: tuple[Push, ...] = (Push(3.0, 1.0, (1.5, 0.0)),)
-
-
-def _check(value: float, name: str, *, positive: bool) -> float:
-    """Return value as float if it is a finite non-bool real that is > 0 (or >= 0)."""
-    if (
-        not isinstance(value, numbers.Real)
-        or isinstance(value, bool | np.bool_)
-        or not math.isfinite(value)
-        or value < 0
-        or (positive and value == 0)
-    ):
-        raise ValueError(f"{name} must be finite and {'> 0' if positive else '>= 0'}: {value!r}")
-    return float(value)
 
 
 class ModeAImpedance:
@@ -56,10 +45,10 @@ class ModeAImpedance:
         k_q: float = 12.0,
         d_q: float = 0.6,
     ) -> None:
-        k_com_scale = _check(k_com_scale, "k_com_scale", positive=True)
-        zeta = _check(zeta, "zeta", positive=True)
-        self.k_q = _check(k_q, "k_q", positive=False)
-        self.d_q = _check(d_q, "d_q", positive=False)
+        k_com_scale = require_real(k_com_scale, "k_com_scale", gt=0.0)
+        zeta = require_real(zeta, "zeta", gt=0.0)
+        self.k_q = require_real(k_q, "k_q", lo=0.0)
+        self.d_q = require_real(d_q, "d_q", lo=0.0)
         eq = settle(model, expected_mode="motor")
         self.model = model
         self.ctrl0 = eq.data.ctrl.copy()
@@ -115,10 +104,10 @@ class ModeBAdmittance:
         max_delta: float = 0.25,
         delay_steps: int = 0,
     ) -> None:
-        self.m_a = _check(m_a, "m_a", positive=True)
-        self.b_a = _check(b_a, "b_a", positive=False)
-        self.k_a = _check(k_a, "k_a", positive=True)
-        self.max_delta = _check(max_delta, "max_delta", positive=True)
+        self.m_a = require_real(m_a, "m_a", gt=0.0)
+        self.b_a = require_real(b_a, "b_a", lo=0.0)
+        self.k_a = require_real(k_a, "k_a", gt=0.0)
+        self.max_delta = require_real(max_delta, "max_delta", gt=0.0)
         if (
             not isinstance(delay_steps, numbers.Integral)
             or isinstance(delay_steps, bool | np.bool_)
@@ -144,7 +133,7 @@ class ModeBAdmittance:
 
     def __call__(self, targets: dict[str, float], obs: Obs, dt: float) -> dict[str, float]:
         """Compute Mode B logical position targets shifted by the admittance state."""
-        dt = _check(dt, "dt", positive=True)
+        dt = require_real(dt, "dt", gt=0.0)
         q_des = pack_joints(targets)
         ramp = ramp_factor(obs.t)
         self._buf.append(obs.torque.copy())

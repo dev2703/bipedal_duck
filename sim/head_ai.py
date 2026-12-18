@@ -2,15 +2,16 @@
 
 from __future__ import annotations
 
+import contextlib
 import math
-from collections.abc import Callable, Mapping, Sequence
+from collections.abc import Mapping
 from typing import NamedTuple
 
 import mujoco
 import numpy as np
 
 from sim.duck import build_model, zero_pose_rotations
-from sim.hal import HEAD_JOINTS, Obs, SimHAL, is_real
+from sim.hal import HEAD_JOINTS, Obs, SimHAL, require_real, require_vec
 from sim.rollout import Controller
 
 CAM_NAME = "head_cam"
@@ -32,12 +33,6 @@ def clamp(val: float, bounds: tuple[float, float]) -> float:
     return max(bounds[0], min(bounds[1], val))
 
 
-def _validate_xyz(pos_xyz: Sequence[float]) -> list[float]:
-    if len(pos_xyz) != 3 or not all(is_real(v) and math.isfinite(float(v)) for v in pos_xyz):
-        raise ValueError(f"Target position must be 3 finite real numbers: {pos_xyz!r}")
-    return [float(v) for v in pos_xyz]
-
-
 def build_head_model(
     *,
     mg90s_est: bool = True,
@@ -52,17 +47,14 @@ def build_head_model(
         if head_body is None:
             raise ValueError("Missing head_assembly body in MJCF spec")
 
-        pos_local = (rot.T @ np.array(CAM_POS_WORLD, dtype=float)).tolist()
-        x_cam_local = rot.T @ np.array([0.0, -1.0, 0.0], dtype=float)
-        y_cam_local = rot.T @ np.array([0.0, 0.0, 1.0], dtype=float)
-        cam = head_body.add_camera(name=CAM_NAME, pos=pos_local)
+        cam = head_body.add_camera(name=CAM_NAME, pos=(rot.T @ np.array(CAM_POS_WORLD)).tolist())
         cam.alt.type = mujoco.mjtOrientation.mjORIENTATION_XYAXES
-        cam.alt.xyaxes = np.concatenate([x_cam_local, y_cam_local]).tolist()
+        # Image x = world -y, image y = world +z: the camera looks along world +x.
+        x_axis, y_axis = rot.T @ [0.0, -1.0, 0.0], rot.T @ [0.0, 0.0, 1.0]
+        cam.alt.xyaxes = np.concatenate([x_axis, y_axis]).tolist()
 
         target = spec.worldbody.add_body(
-            name=TARGET_BODY,
-            mocap=True,
-            pos=list(DEFAULT_TARGET_XYZ),
+            name=TARGET_BODY, mocap=True, pos=list(DEFAULT_TARGET_XYZ)
         )
         target.add_geom(
             type=mujoco.mjtGeom.mjGEOM_SPHERE,
@@ -83,7 +75,7 @@ def build_head_model(
 
 def set_target(hal: SimHAL, pos_xyz: tuple[float, float, float]) -> None:
     """Move the non-colliding mocap gaze target sphere and refresh kinematics."""
-    coords = _validate_xyz(pos_xyz)
+    coords = require_vec(pos_xyz, 3, "Target position")
     body_id = hal.model.body(TARGET_BODY).id
     mocap_id = int(hal.model.body_mocapid[body_id])
     if mocap_id < 0:
@@ -105,9 +97,8 @@ def target_bearing(hal: SimHAL, rng: np.random.Generator | None = None) -> Beari
     cam_id = hal.model.camera(CAM_NAME).id
     tgt_id = hal.model.body(TARGET_BODY).id
 
-    d_world = hal.data.xpos[tgt_id] - hal.data.cam_xpos[cam_id]
     cam_xmat = hal.data.cam_xmat[cam_id].reshape(3, 3)
-    d_cam = cam_xmat.T @ d_world
+    d_cam = cam_xmat.T @ (hal.data.xpos[tgt_id] - hal.data.cam_xpos[cam_id])
     # MuJoCo camera axes: +x right, +y up, +z back (optical forward is -z).
     left = -float(d_cam[0])
     up = float(d_cam[1])
@@ -116,9 +107,8 @@ def target_bearing(hal: SimHAL, rng: np.random.Generator | None = None) -> Beari
     # Behind the camera (fwd <= 0) use the lateral range so el stays bounded instead of flipping.
     el = math.atan2(up, fwd if fwd > 0.0 else math.hypot(fwd, left))
 
-    d_trunk_world = hal.data.xpos[tgt_id] - hal.data.xpos[hal.trunk_id]
     trunk_xmat = hal.data.xmat[hal.trunk_id].reshape(3, 3)
-    d_trunk = trunk_xmat.T @ d_trunk_world
+    d_trunk = trunk_xmat.T @ (hal.data.xpos[tgt_id] - hal.data.xpos[hal.trunk_id])
     raw_audio_az = math.atan2(float(d_trunk[1]), float(d_trunk[0]))
     if rng is not None:
         raw_audio_az += float(rng.normal(0.0, _AUDIO_NOISE_STD_RAD))
@@ -144,13 +134,9 @@ class FrameSource:
         if mujoco.mj_name2id(model, mujoco.mjtObj.mjOBJ_CAMERA, camera) < 0:
             raise ValueError(f"Camera {camera!r} not found in model")
         self._renderer: mujoco.Renderer | None = None
-        self.available = False
-        try:
+        with contextlib.suppress(Exception):
             self._renderer = mujoco.Renderer(model, height=self.height, width=self.width)
-            self.available = True
-        except Exception:
-            self._renderer = None
-            self.available = False
+        self.available = self._renderer is not None
 
     def render(self, data: mujoco.MjData) -> np.ndarray | None:
         """Render RGB uint8 (H, W, 3) frame from head_cam, or None if GL is unavailable."""
@@ -179,9 +165,7 @@ def detect_centroid(rgb: np.ndarray) -> tuple[float, float] | None:
     height, width = arr.shape[:2]
     if height == 0 or width == 0:
         raise ValueError("Image must have non-zero height and width")
-    r = arr[:, :, 0].astype(np.float32)
-    g = arr[:, :, 1].astype(np.float32)
-    b = arr[:, :, 2].astype(np.float32)
+    r, g, b = np.moveaxis(arr[:, :, :3].astype(np.float32), 2, 0)
     mask = (r >= 120.0) & (r > 1.8 * g) & (r > 1.8 * b)
     ys, xs = np.nonzero(mask)
     if ys.size == 0:
@@ -192,69 +176,46 @@ def detect_centroid(rgb: np.ndarray) -> tuple[float, float] | None:
 
 
 def pixel_to_bearing(
-    u: float,
-    v: float,
-    fovy_deg: float,
-    width: int,
-    height: int,
+    u: float, v: float, fovy_deg: float, width: int, height: int
 ) -> tuple[float, float]:
     """Convert normalized pixel (u right, v down) to pinhole (az left, el up) in radians."""
-    if not (is_real(u) and is_real(v) and math.isfinite(u) and math.isfinite(v)):
-        raise ValueError(f"Normalized coordinates must be finite reals: ({u!r}, {v!r})")
-    if not (is_real(fovy_deg) and 0.0 < float(fovy_deg) < 180.0):
+    u, v = require_real(u, "u"), require_real(v, "v")
+    fovy = require_real(fovy_deg, "fovy_deg", gt=0.0)
+    if fovy >= 180.0:
         raise ValueError(f"fovy_deg must be in (0, 180): {fovy_deg!r}")
     if width <= 0 or height <= 0:
         raise ValueError(f"width and height must be > 0: {width}x{height}")
-    tan_hy = math.tan(math.radians(float(fovy_deg)) * 0.5)
+    tan_hy = math.tan(math.radians(fovy) * 0.5)
     tan_hx = tan_hy * (float(width) / float(height))
-    az = math.atan2(-float(u) * tan_hx, 1.0)
-    el = math.atan2(-float(v) * tan_hy, 1.0)
-    return (az, el)
+    return (math.atan2(-u * tan_hx, 1.0), math.atan2(-v * tan_hy, 1.0))
 
 
-_EXPRESSION_FNS: dict[str, Callable[[float], dict[str, float]]] = {
-    "idle": lambda t: {
-        "neck_pitch": 0.05 * math.sin(_TAU * 0.25 * t),
-        "head_pitch": -0.05 * math.sin(_TAU * 0.25 * t),
-        "head_yaw": 0.10 * math.sin(_TAU * 0.20 * t),
-        "head_roll": 0.0,
-        "left_antenna": 0.12 * math.sin(_TAU * 0.30 * t),
-        "right_antenna": 0.12 * math.sin(_TAU * 0.30 * t),
-    },
-    "curious": lambda t: {
-        "neck_pitch": 0.12,
-        "head_pitch": 0.08 * math.sin(_TAU * 0.40 * t),
-        "head_yaw": 0.25 * math.sin(_TAU * 0.35 * t),
-        "head_roll": 0.22,
-        "left_antenna": 0.35 + 0.10 * math.sin(_TAU * 0.60 * t),
-        "right_antenna": -0.20 + 0.10 * math.sin(_TAU * 0.60 * t),
-    },
-    "happy": lambda t: {
-        "neck_pitch": 0.15 * math.sin(_TAU * 0.75 * t),
-        "head_pitch": 0.18 * math.sin(_TAU * 0.75 * t),
-        "head_yaw": 0.15 * math.sin(_TAU * 0.45 * t),
-        "head_roll": 0.12 * math.sin(_TAU * 0.75 * t),
-        "left_antenna": 0.40 * math.sin(_TAU * 0.90 * t),
-        "right_antenna": -0.40 * math.sin(_TAU * 0.90 * t),
-    },
-    "alert": lambda t: {
-        "neck_pitch": 0.25,
-        "head_pitch": 0.15,
-        "head_yaw": 0.30 * math.sin(_TAU * 0.50 * t),
-        "head_roll": 0.0,
-        "left_antenna": 0.35 + 0.08 * math.sin(_TAU * 0.80 * t),
-        "right_antenna": 0.35 + 0.08 * math.sin(_TAU * 0.80 * t),
-    },
-    "listening": lambda t: {
-        "neck_pitch": 0.10,
-        "head_pitch": 0.10,
-        "head_yaw": 0.18,
-        "head_roll": -0.18,
-        "left_antenna": 0.20 + 0.12 * math.sin(_TAU * 0.50 * t),
-        "right_antenna": 0.20 - 0.12 * math.sin(_TAU * 0.50 * t),
-    },
+# One (offset rad, amplitude rad, frequency Hz) triple per joint, evaluated as
+# offset + amplitude * sin(2*pi*f*t); bounded (<=0.5 rad, <=1.0 Hz). Joint order is
+# HEAD_AND_ANTENNA_JOINTS: neck_pitch, head_pitch, head_yaw / head_roll, left, right antenna.
+_EXPRESSION_TABLE: dict[str, tuple[tuple[float, float, float], ...]] = {
+    "idle": (
+        (0.0, 0.05, 0.25), (0.0, -0.05, 0.25), (0.0, 0.10, 0.20),
+        (0.0, 0.0, 0.0), (0.0, 0.12, 0.30), (0.0, 0.12, 0.30),
+    ),
+    "curious": (
+        (0.12, 0.0, 0.0), (0.0, 0.08, 0.40), (0.0, 0.25, 0.35),
+        (0.22, 0.0, 0.0), (0.35, 0.10, 0.60), (-0.20, 0.10, 0.60),
+    ),
+    "happy": (
+        (0.0, 0.15, 0.75), (0.0, 0.18, 0.75), (0.0, 0.15, 0.45),
+        (0.0, 0.12, 0.75), (0.0, 0.40, 0.90), (0.0, -0.40, 0.90),
+    ),
+    "alert": (
+        (0.25, 0.0, 0.0), (0.15, 0.0, 0.0), (0.0, 0.30, 0.50),
+        (0.0, 0.0, 0.0), (0.35, 0.08, 0.80), (0.35, 0.08, 0.80),
+    ),
+    "listening": (
+        (0.10, 0.0, 0.0), (0.10, 0.0, 0.0), (0.18, 0.0, 0.0),
+        (-0.18, 0.0, 0.0), (0.20, 0.12, 0.50), (0.20, -0.12, 0.50),
+    ),
 }
-EXPRESSIONS: tuple[str, ...] = tuple(_EXPRESSION_FNS)  # bounded (<=0.5 rad, <=1.0 Hz) generators
+EXPRESSIONS: tuple[str, ...] = tuple(_EXPRESSION_TABLE)
 
 
 class ExpressionPlayer:
@@ -268,12 +229,10 @@ class ExpressionPlayer:
         missing = [j for j in HEAD_AND_ANTENNA_JOINTS if j not in limits]
         if missing:
             raise ValueError(f"limits missing head/antenna joints: {missing}")
-        if not (is_real(blend_s) and math.isfinite(blend_s) and blend_s >= 0.0):
-            raise ValueError(f"blend_s must be finite and >= 0: {blend_s!r}")
+        self.blend_s = require_real(blend_s, "blend_s", lo=0.0)
         self.limits: dict[str, tuple[float, float]] = {
             j: (float(limits[j][0]), float(limits[j][1])) for j in HEAD_AND_ANTENNA_JOINTS
         }
-        self.blend_s = float(blend_s)
         self._current = "idle"
         self._switch_t = 0.0
         self._from_pose: dict[str, float] = self._eval_clamped("idle", 0.0)
@@ -284,8 +243,11 @@ class ExpressionPlayer:
         return cls({j: hal.joint_limits(j) for j in HEAD_AND_ANTENNA_JOINTS}, blend_s)
 
     def _eval_clamped(self, name: str, t: float) -> dict[str, float]:
-        raw = _EXPRESSION_FNS[name](t)
-        return {j: clamp(raw[j], self.limits[j]) for j in HEAD_AND_ANTENNA_JOINTS}
+        rows = zip(HEAD_AND_ANTENNA_JOINTS, _EXPRESSION_TABLE[name], strict=True)
+        return {
+            j: clamp(off + amp * math.sin(_TAU * freq * t), self.limits[j])
+            for j, (off, amp, freq) in rows
+        }
 
     @property
     def current(self) -> str:
@@ -294,15 +256,14 @@ class ExpressionPlayer:
 
     def set_expression(self, name: str, now_s: float = 0.0) -> None:
         """Switch to a named expression, starting a smoothstep blend from current pose."""
-        if name not in _EXPRESSION_FNS:
+        if name not in _EXPRESSION_TABLE:
             raise ValueError(f"Unknown expression {name!r}; expected one of {EXPRESSIONS}")
-        if not (is_real(now_s) and math.isfinite(now_s)):
-            raise ValueError(f"now_s must be finite: {now_s!r}")
+        now_s = require_real(now_s, "now_s")
         if name == self._current:
             return
-        self._from_pose = self.targets(float(now_s))
+        self._from_pose = self.targets(now_s)
         self._current = name
-        self._switch_t = float(now_s)
+        self._switch_t = now_s
 
     def targets(self, t: float) -> dict[str, float]:
         """Return clamped logical targets for HEAD_AND_ANTENNA_JOINTS at time t."""

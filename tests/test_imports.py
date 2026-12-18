@@ -1,15 +1,13 @@
-"""Every first-party module must import; a missing sibling (e.g. rl.spec) fails CI."""
-
 import importlib
 import pkgutil
 
 import pytest
 
-PACKAGES = ["sim", "scripts", "electronics", "firmware", "studio", "cad", "blender", "rl"]
-# Only third-party names from optional groups or MicroPython-only builtins may be absent.
-OPTIONAL = {"build123d", "trimesh", "onnx", "onnxruntime", "bpy"}
+PACKAGES = [
+    "sim", "scripts", "electronics", "firmware", "studio", "cad", "blender", "rl", "runtime",
+]
+OPTIONAL = {"build123d", "trimesh", "onnx", "onnxruntime", "bpy", "serial"}
 MICROPYTHON = {"machine", "utime", "micropython", "ustruct", "uos", "rp2", "network"}
-# firmware/pico2/main.py uses the flat on-device layout (`import bno085`), not package imports.
 ON_DEVICE_FLAT = {"firmware.pico2.main": {"bno085", "controller", "protocol", "pins"}}
 
 
@@ -20,6 +18,7 @@ def _modules() -> list[str]:
         try:
             path = importlib.import_module(pkg).__path__
         except AttributeError:  # single-file module such as blender/shells.py has no package
+        except AttributeError:  # single-file module such as blender/shells.py
             continue
         names += [m.name for m in pkgutil.walk_packages(path, f"{pkg}.")]
     return names

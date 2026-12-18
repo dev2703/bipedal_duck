@@ -22,6 +22,9 @@ rl = [
     "onnx>=1.16",
     "onnxruntime>=1.19",
 ]
+pi = [
+    "pyserial>=3.5",
+]
 
 [tool.pytest.ini_options]
 pythonpath = ["."]
@@ -35,4 +38,4 @@ target-version = "py311"
 select = ["E", "F", "I", "UP", "B"]
 
 [tool.ruff.lint.isort]
-known-first-party = ["sim", "scripts", "electronics", "firmware", "studio", "cad", "blender", "rl"]
+known-first-party = ["sim", "scripts", "electronics", "firmware", "studio", "cad", "blender", "rl", "runtime"]
