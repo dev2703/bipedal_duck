@@ -13,8 +13,8 @@ from sim.compliance import (
     ModeAImpedance,
     ModeBAdmittance,
 )
-from sim.duck import RAMP_S, build_model, standing_targets
-from sim.hal import ANTENNA_JOINTS, HEAD_JOINTS, JOINTS, Obs, SimHAL, pack_joints
+from sim.duck import build_model, standing_targets
+from sim.hal import ANTENNA_JOINTS, HEAD_JOINTS, JOINTS, RAMP_S, Obs, SimHAL, pack_joints
 from sim.lqr import SETTLE_S, StandingLQR, settle
 from sim.rollout import (
     DEFAULT_PUSHES,

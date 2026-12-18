@@ -21,6 +21,7 @@ import mujoco
 import numpy as np
 import pytest
 
+from cad import params as P
 from scripts import render_cad
 from sim.cad_payload import build_cad_model, load_mass_props
 from sim.duck import HEAD_PAYLOAD_DIMS, TRUNK_PAYLOAD_DIMS, build_model
@@ -670,16 +671,16 @@ def _edit_trunk_com(props: dict) -> None:
 
 
 def _edit_pi5_x(props: dict) -> None:
-    _bom(props, "torso_edge", "pi5_4gb")["center_m"][0] = 0.05
+    _bom(props, "torso_edge", "pi5_4gb")["center_m"][0] = 0.2  # outweighs 9 rear carrier parts
 
 
-def _edit_buck_group(props: dict) -> None:
-    _bom(props, "torso_edge", "5v_5a_buck")["group"] = "fastener"
+def _edit_carrier_group(props: dict) -> None:
+    _bom(props, "torso_edge", "duck_carrier_pcb")["group"] = "fastener"
 
 
 def _drop_caps(props: dict) -> None:
     bom = props["parts"]["torso_edge"]["bom"]
-    bom.remove(_bom(props, "torso_edge", "holdup_caps_2x3300uF"))
+    bom.remove(_bom(props, "torso_edge", "holdup_caps_7x1000uF"))
 
 
 @pytest.mark.parametrize(
@@ -687,10 +688,10 @@ def _drop_caps(props: dict) -> None:
     [
         (_edit_head_mass, "head mass <= 80 g", "80.5 g"),
         (_edit_trunk_com, "edge trunk CoM x <= 0", "x = +1.0 mm"),
-        (_edit_pi5_x, "edge electronics CoM x <= 0", "4 parts"),
-        (_edit_buck_group, "edge electronics CoM", "3 electronics entries (need >= 4), "
-         "missing ['5v_5a_buck']"),
-        (_drop_caps, "edge electronics CoM", "missing ['holdup_caps_2x3300uF']"),
+        (_edit_pi5_x, "edge electronics CoM x <= 0", "(10 parts)"),
+        (_edit_carrier_group, "edge electronics CoM", "9 electronics entries (need >= 4), "
+         "missing ['duck_carrier_pcb']"),
+        (_drop_caps, "edge electronics CoM", "missing ['holdup_caps_7x1000uF']"),
     ],
 )
 def test_check_mass_fails(edit, row: str, reason: str) -> None:
@@ -848,3 +849,180 @@ def test_render_cad_gl(
     assert render_cad.main(["--mass-props", str(props), "--out", str(out)]) == 0
     assert _png_size(out.read_bytes()) == (960, 720)
     assert not (tmp_path / "hero_fallback.png").exists()
+
+
+# --- 6. cad.params carrier PCB frame and fixture parity ------------------------------------------
+CARRIER_PARTS = (
+    "carrier_low_parts", "k_estop_relay", "bno085", "pico2", "j_batt_xt60", "f_main_clip"
+)
+EDGE_ELECTRONICS = {"pi5_4gb", "active_cooler", "duck_carrier_pcb", *CARRIER_PARTS,
+                    "holdup_caps_7x1000uF"}
+
+
+def _spec(sku: str, name: str) -> P.ComponentSpec:
+    return next(s for s in P.TORSO_SPECS[sku] if s.name == name)
+
+
+def _span_mm(spec: P.ComponentSpec, axis: int) -> tuple[float, float]:
+    c, h = spec.center_m[axis] * 1e3, spec.size_m[axis] * 1e3 / 2.0
+    return round(c - h, 6), round(c + h, 6)
+
+
+def _hole_clear_mm(hole: tuple[float, float], xs: tuple, ys: tuple) -> float:
+    """Distance from a hole centre to an axis-aligned rectangle (0 when inside it)."""
+    dx = max(xs[0] - hole[0], 0.0, hole[0] - xs[1])
+    return float(np.hypot(dx, max(ys[0] - hole[1], 0.0, hole[1] - ys[1])))
+
+
+def test_carrier_pcb_constants() -> None:
+    assert (P.CARRIER_PCB_X_MM, P.CARRIER_PCB_Y_MM, P.CARRIER_PCB_Z_MM) == (60.0, 88.0, 1.6)
+    assert P.CARRIER_PCB_Z_BOTTOM_MM == 30.0
+    assert P.CARRIER_PCB_ORIGIN_TRUNK_MM == (-102.0, 44.0)
+    assert set(P.CARRIER_PCB_HOLES_MM) == {(5.5, 25.0), (5.5, 83.0), (54.5, 25.0), (54.5, 83.0)}
+    for sku in SKUS:  # the BOM board box is the PCB outline at z_bottom
+        pcb = _spec(sku, "duck_carrier_pcb")
+        assert pcb.size_m == (0.06, 0.088, 0.0016)
+        assert [_span_mm(pcb, ax) for ax in range(3)] == [(-102.0, -42.0), (-44.0, 44.0),
+                                                           (30.0, 31.6)]
+
+
+@pytest.mark.parametrize(
+    "pt", [(0.0, 0.0), (5.5, 25.0), (54.5, 83.0), (60.0, 88.0), (-3.25, 123.5), (1e-3, -7.7)]
+)
+def test_trunk_pcb_transforms_are_inverse(pt: tuple[float, float]) -> None:
+    there = P.pcb_to_trunk_mm(*pt)
+    assert P.trunk_to_pcb_mm(*there) == pytest.approx(pt, abs=1e-12)
+    assert P.pcb_to_trunk_mm(*P.trunk_to_pcb_mm(*pt)) == pytest.approx(pt, abs=1e-12)
+    if pt[0] * 4 == int(pt[0] * 4) and pt[1] * 4 == int(pt[1] * 4):  # quarter-mm grid: exact
+        assert P.trunk_to_pcb_mm(*there) == pt
+
+
+def test_trunk_pcb_transform_axes() -> None:
+    assert P.trunk_to_pcb_mm(-102.0, 44.0) == (0.0, 0.0)
+    assert P.pcb_to_trunk_mm(60.0, 88.0) == (-42.0, -44.0)  # PCB +Y runs along trunk -y
+    # Carrier holes land on the Pi 5 58x49 M2.5 grid in the trunk frame.
+    pi5 = {(P.BAY_CENTER_X_MM + sx * 24.5, P.PI5_HOLE_OFFSET_Y_MM + sy * 29.0)
+           for sx in (-1, 1) for sy in (-1, 1)}
+    assert {P.pcb_to_trunk_mm(*h) for h in P.CARRIER_PCB_HOLES_MM} == pi5
+    for px, py in P.CARRIER_PCB_HOLES_MM:
+        assert 0.0 < px < P.CARRIER_PCB_X_MM and 0.0 < py < P.CARRIER_PCB_Y_MM
+
+
+def test_torso_keepouts_follow_carrier_layout() -> None:
+    names = {sku: {k.name for k in P.torso_keepouts(sku)} for sku in SKUS}
+    assert names["edge"] == EDGE_ELECTRONICS
+    assert names["base"] == {"pi_zero_2w", "duck_carrier_pcb", *CARRIER_PARTS}
+    assert (len(names["base"]), len(names["edge"])) == (8, 10)
+    assert not any("buck" in n or "tray" in n for ns in names.values() for n in ns)
+    assert set(P.CARRIER_ZONES) == {*CARRIER_PARTS, "holdup_caps_7x1000uF"}
+    pcb_top = P.CARRIER_PCB_Z_BOTTOM_MM + P.CARRIER_PCB_Z_MM
+    for sku in SKUS:  # each carrier spec is exactly its zone box, seated on the PCB top
+        for name in names[sku] & set(P.CARRIER_ZONES):
+            zone, spec = P.CARRIER_ZONES[name], _spec(sku, name)
+            assert [_span_mm(spec, ax) for ax in range(3)] == [zone.x_mm, zone.y_mm, zone.z_mm]
+            assert (spec.mass_g, zone.z_mm[0]) == (zone.mass_g, pcb_top), name
+
+
+def test_carrier_zones_inside_pcb_disjoint_and_clear_of_holes() -> None:
+    clear = P.STANDOFF_OD_MM / 2.0
+    assert clear == 3.4
+    assert set(P.PI5_HOLES_TRUNK_MM) == {(-96.5, -39.0), (-96.5, 19.0), (-47.5, -39.0),
+                                         (-47.5, 19.0)}
+    for name, zone in P.CARRIER_ZONES.items():
+        assert -102.0 < zone.x_mm[0] < zone.x_mm[1] < -42.0, name  # strictly inside the outline
+        assert -44.0 < zone.y_mm[0] < zone.y_mm[1] < 44.0, name
+        assert zone.z_mm[0] < zone.z_mm[1] and zone.mass_g > 0.0, name
+        for hole in P.PI5_HOLES_TRUNK_MM:
+            assert _hole_clear_mm(hole, zone.x_mm, zone.y_mm) >= clear, (name, hole)
+        px0, py0, px1, py1 = P.zone_pcb_rect(name)
+        for hole in P.CARRIER_PCB_HOLES_MM:  # same clearance seen from the PCB frame
+            assert _hole_clear_mm(hole, (px0, px1), (py0, py1)) >= clear, (name, hole)
+    zones = list(P.CARRIER_ZONES.items())
+    for i, (name_a, a) in enumerate(zones):
+        for name_b, b in zones[i + 1 :]:
+            gap = max(a.x_mm[0] - b.x_mm[1], b.x_mm[0] - a.x_mm[1],
+                      a.y_mm[0] - b.y_mm[1], b.y_mm[0] - a.y_mm[1])
+            assert gap > 0.0, (name_a, name_b, gap)
+
+
+@pytest.mark.parametrize("name", list(P.CARRIER_ZONES))
+def test_zone_pcb_rect_matches_zone(name: str) -> None:
+    zone = P.CARRIER_ZONES[name]
+    px0, py0, px1, py1 = P.zone_pcb_rect(name)
+    assert 0.0 <= px0 < px1 <= P.CARRIER_PCB_X_MM and 0.0 <= py0 < py1 <= P.CARRIER_PCB_Y_MM
+    w, h = zone.x_mm[1] - zone.x_mm[0], zone.y_mm[1] - zone.y_mm[0]
+    assert (px1 - px0, py1 - py0) == pytest.approx((w, h), abs=1e-9)
+    # PCB +Y runs along trunk -y: (px0, py1) is the trunk min corner, (px1, py0) the max.
+    assert P.pcb_to_trunk_mm(px0, py1) == pytest.approx((zone.x_mm[0], zone.y_mm[0]), abs=1e-9)
+    assert P.pcb_to_trunk_mm(px1, py0) == pytest.approx((zone.x_mm[1], zone.y_mm[1]), abs=1e-9)
+
+
+def test_zone_pcb_rect_golden_and_unknown_name() -> None:
+    assert P.zone_pcb_rect("pico2") == (8.0, 33.5, 59.0, 54.5)
+    with pytest.raises(KeyError):
+        P.zone_pcb_rect("pico2_bno085")
+
+
+@pytest.mark.parametrize(("sku", "z0"), [("base", -4.0), ("edge", -2.4)])
+def test_lid_standoffs_seat_without_gap(sku: str, z0: float) -> None:
+    """Base lid posts start on the -4.0 mm cradle standoffs; Edge on the 1.6 mm Pi 5 PCB."""
+    cradle_top = P.BAY_BASE_Z_MM + P.BAY_PLATE_Z_MM + P.STANDOFF_HEIGHT_MM
+    seat = cradle_top + (1.6 if sku == "edge" else 0.0)
+    lid = _spec(sku, "lid_standoffs")
+    assert z0 == pytest.approx(seat, abs=1e-9)
+    assert _span_mm(lid, 2) == pytest.approx((z0, P.CARRIER_PCB_Z_BOTTOM_MM), abs=1e-6)
+    assert _span_mm(lid, 0) == pytest.approx((-99.9, -44.1), abs=1e-6)  # Pi 5 holes +- OD/2
+    assert _span_mm(lid, 1) == pytest.approx((-42.4, 22.4), abs=1e-6)
+    assert (lid.group, lid.keepout) == ("fastener", False)
+
+
+@pytest.mark.parametrize(
+    ("zone", "match"),
+    [
+        (P.CarrierZone((-103.0, -95.0), (0.0, 5.0), (31.6, 35.0), 1.0, ()), "outside PCB"),
+        (P.CarrierZone((-99.0, -94.0), (15.0, 23.0), (31.6, 35.0), 1.0, ()), "clears hole"),
+        (P.CarrierZone((-93.2, -92.5), (17.0, 20.0), (31.6, 35.0), 1.0, ()), "by 3.30 mm"),
+        (P.CARRIER_ZONES["pico2"], "'pico2' and 'bad' overlap"),  # duplicate real zone
+        (P.CarrierZone((-94.0, -43.0), (10.5, 11.0), (31.6, 35.0), 1.0, ()), "overlap/touch"),
+    ],
+    ids=["outside_pcb", "covers_hole", "hole_near_miss", "overlaps_zone", "touches_zone"],
+)
+def test_validate_carrier_layout_fails_loudly(
+    monkeypatch: pytest.MonkeyPatch, zone: P.CarrierZone, match: str
+) -> None:
+    monkeypatch.setitem(P.CARRIER_ZONES, "bad", zone)
+    with pytest.raises(ValueError, match=match):
+        P._validate_carrier_layout()
+
+
+def test_validate_carrier_layout_accepts_real_and_clear_zone(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    P._validate_carrier_layout()
+    # 3.5 mm from hole (-96.5, 19.0), >= 1 mm from every zone: a valid extra part passes.
+    monkeypatch.setitem(
+        P.CARRIER_ZONES, "ok", P.CarrierZone((-93.0, -92.5), (17.0, 20.0), (31.6, 35.0), 1.0, ())
+    )
+    P._validate_carrier_layout()
+
+
+def test_fixture_bom_and_keepouts_match_params() -> None:
+    """tests/fixtures/mass_props.json BOM + keep-outs are exactly cad.params at its printed_g."""
+    parts = _fixture()["parts"]
+    for sku in SKUS:
+        part = parts[f"torso_{sku}"]
+        assert part["bom"] == [s.to_dict() for s in P.torso_bom(sku, part["printed_g"])], sku
+        assert part["keepouts"] == [k.to_dict() for k in P.torso_keepouts(sku)], sku
+    head = parts["head"]
+    assert head["bom"] == [s.to_dict() for s in P.head_bom(head["printed_g"])]
+    assert head["keepouts"] == [k.to_dict() for k in P.head_keepouts()]
+    # One shared printed cradle (plate + standoffs only) for both SKUs.
+    assert parts["torso_base"]["printed_g"] == parts["torso_edge"]["printed_g"]
+    assert parts["torso_base"]["min_wall_mm"] == parts["torso_edge"]["min_wall_mm"]
+    cradle = _bom(_fixture(), "torso_edge", "cradle")
+    cradle_h = P.BAY_PLATE_Z_MM + P.STANDOFF_HEIGHT_MM
+    assert cradle["size_m"] == pytest.approx([0.064, 0.0914, cradle_h * 1e-3])
+    assert {b["name"] for b in parts["torso_edge"]["bom"] if b["group"] == "electronics"} == (
+        EDGE_ELECTRONICS
+    )
+    assert head["min_wall_mm"] >= P.MIN_WALL_MM and head["mass_kg"] * 1e3 <= 80.0

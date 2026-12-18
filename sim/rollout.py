@@ -5,12 +5,13 @@ from typing import NamedTuple
 
 import numpy as np
 
-from sim.duck import RAMP_S, standing_targets
-from sim.hal import JOINTS, STALL_ARR, Obs, SimHAL, pack_joints
+from sim.duck import standing_targets
+from sim.hal import JOINTS, RAMP_S, STALL_ARR, Obs, SimHAL, pack_joints
+from sim.hal import MIN_UP_Z as MIN_UP_Z
+from sim.hal import is_tilted as is_tilted
 
 HEAD_BUDGET_G = 100
 FALL_Z = 0.12
-MIN_UP_Z = 0.7
 MAX_PEAK_PCT = 50.0
 MAX_RMS_PCT = 30.0
 PUSH_N = 2.5
@@ -61,12 +62,46 @@ def max_pct(forces: np.ndarray) -> tuple[float, str]:
     return float(pcts[idx]), JOINTS[idx]
 
 
-def has_fallen(obs: Obs) -> bool:
+class StallMeter:
+    """Peak and RMS joint torque over the samples added, as percent of each servo's stall."""
+
+    def __init__(self) -> None:
+        self.peak = np.zeros(len(JOINTS))
+        self.sq_force = np.zeros(len(JOINTS))
+        self.n_samples = 0
+
+    def add(self, force: np.ndarray) -> None:
+        """Accumulate one JOINTS-ordered torque sample (N.m, either sign)."""
+        arr = np.asarray(force, dtype=float)
+        if arr.shape != (len(JOINTS),):
+            raise ValueError(f"force must have shape ({len(JOINTS)},), got {arr.shape}")
+        mag = np.abs(arr)
+        self.peak = np.maximum(self.peak, mag)
+        self.sq_force += mag * mag
+        self.n_samples += 1
+
+    def peak_pct(self) -> tuple[float, str]:
+        """Return (percent_of_stall, joint_name) of the worst peak; 0 % with no samples."""
+        return max_pct(self.peak)
+
+    def rms_pct(self) -> tuple[float, str]:
+        """Return (percent_of_stall, joint_name) of the worst RMS; 0 % with no samples."""
+        return max_pct(np.sqrt(self.sq_force / max(1, self.n_samples)))
+
+
+def is_fallen(root_z: float, trunk_up_z: float) -> bool:
     """Return True if trunk height or uprightness violates standing thresholds."""
-    return obs.root_z < FALL_Z or obs.trunk_up_z < MIN_UP_Z
+    return root_z < FALL_Z or trunk_up_z < MIN_UP_Z
 
 
-def _push_at(t: float, pushes: Sequence[Push]) -> tuple[float, float]:
+def has_fallen(obs: Obs) -> bool:
+    """Return True if trunk height or uprightness violates standing thresholds (sim only)."""
+    if obs.root_z is None:
+        raise ValueError("obs.root_z is required for sim fall detection")
+    return is_fallen(obs.root_z, obs.trunk_up_z)
+
+
+def push_at(t: float, pushes: Sequence[Push]) -> tuple[float, float]:
     """Sum of forces of all pushes active at time t; (0.0, 0.0) when none."""
     fx = fy = 0.0
     for p in pushes:
@@ -101,17 +136,15 @@ def run_standing_rollout(
     steps = int(duration_s / dt)
     measure_start = int(RAMP_S / dt)
 
-    peak = np.zeros(len(JOINTS))
-    sq_force = np.zeros(len(JOINTS))
+    meter = StallMeter()
     sq_err = 0.0
-    fell = False
-    self_col = False
+    fell = self_col = False
 
     obs = hal.read_obs()
     for k in range(steps):
         t = obs.t
         targets = standing_targets(t)
-        push = _push_at(t, pushes)
+        push = push_at(t, pushes)
         cmd = targets if controller is None else controller(targets, obs, dt)
         obs = (
             hal.step(cmd, push)
@@ -121,32 +154,15 @@ def run_standing_rollout(
         fell = fell or has_fallen(obs)
         self_col = self_col or hal.has_self_collision()
         if k >= measure_start:
-            force = np.abs(obs.torque)
-            peak = np.maximum(peak, force)
-            sq_force += force * force
+            meter.add(obs.torque)
             err = pack_joints(targets) - obs.qpos
             sq_err += float(np.dot(err, err))
 
-    n_meas = max(1, steps - measure_start)
-    peak_pct, peak_joint = max_pct(peak)
-    rms_pct, rms_joint = max_pct(np.sqrt(sq_force / n_meas))
-    err_rms = float(np.sqrt(sq_err / (n_meas * len(JOINTS))))
+    peak_pct, peak_joint = meter.peak_pct()
+    rms_pct, rms_joint = meter.rms_pct()
+    err_rms = float(np.sqrt(sq_err / (max(1, meter.n_samples) * len(JOINTS))))
     warned = bool(hal.sim_warnings())
-    passed = (
-        (not fell)
-        and (not self_col)
-        and (not warned)
-        and peak_pct < MAX_PEAK_PCT
-        and rms_pct < MAX_RMS_PCT
-    )
+    passed = not (fell or self_col or warned) and peak_pct < MAX_PEAK_PCT and rms_pct < MAX_RMS_PCT
     return RolloutResult(
-        fell=fell,
-        self_col=self_col,
-        warned=warned,
-        peak_pct=peak_pct,
-        peak_joint=peak_joint,
-        rms_pct=rms_pct,
-        rms_joint=rms_joint,
-        err_rms=err_rms,
-        passed=passed,
+        fell, self_col, warned, peak_pct, peak_joint, rms_pct, rms_joint, err_rms, passed
     )

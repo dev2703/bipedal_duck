@@ -20,6 +20,10 @@ from scripts.studio import main as studio_main
 from sim.duck import RAMP_S
 from sim.head_ai import EXPRESSIONS, set_target, target_bearing
 from studio.server import MAX_BODY_BYTES, REQUEST_TIMEOUT_S, StudioSim, encode_png, make_server
+from sim.hal import RAMP_S
+from sim.head_ai import EXPRESSIONS, set_target, target_bearing
+from sim.png import encode_png
+from studio.server import MAX_BODY_BYTES, StudioSim, make_server
 
 PNG_SIG = b"\x89PNG\r\n\x1a\n"
 BANNER = "Software stop only — hardware E-stop cuts the 2S servo rail."
@@ -43,7 +47,7 @@ STATE_KEYS = {
 def studio() -> Iterator[tuple[StudioSim, str]]:
     sim = StudioSim(render=False)
     server = make_server(sim, "127.0.0.1", port=0)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread = threading.Thread(target=lambda: server.serve_forever(poll_interval=0.01), daemon=True)
     thread.start()
     try:
         yield sim, f"http://127.0.0.1:{server.server_address[1]}"
