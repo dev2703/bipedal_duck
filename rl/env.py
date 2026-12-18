@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Vectorized MuJoCo C environment with ThreadPoolExecutor and domain randomization."""
 
 from __future__ import annotations
@@ -7,6 +8,7 @@ import copy
 import math
 import multiprocessing as mp
 import os
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any
@@ -20,6 +22,8 @@ from rl.spec import (
     CTRL_HZ,
     GAIT_PERIOD_S,
     SUBSTEPS,
+    ObsNoise,
+    Sim2Real,
     apply_residual,
     base_targets,
     build_obs,
@@ -36,6 +40,19 @@ _STATE_SPEC = mujoco.mjtState.mjSTATE_FULLPHYSICS
 _DEFAULT_PAYLOADS = (0.0, 0.05)
 _COMMANDS = (COMMANDS["stand"], COMMANDS["walk"])
 _CMD_PROBS = np.array([0.3, 0.7], dtype=np.float64)
+
+
+def _validate_delay_range(pair: tuple[int, int], name: str) -> tuple[int, int]:
+    """Return `pair` as (lo, hi) ints with 0 <= lo <= hi; raise ValueError naming `name`."""
+    if (
+        isinstance(pair, (str, bytes))
+        or not isinstance(pair, Sequence)
+        or len(pair) != 2
+        or not all(isinstance(v, int) and not isinstance(v, bool) for v in pair)
+        or not 0 <= pair[0] <= pair[1]
+    ):
+        raise ValueError(f"{name} must be (lo, hi) ints with 0 <= lo <= hi, got {pair!r}")
+    return int(pair[0]), int(pair[1])
 
 
 @dataclass
@@ -131,6 +148,9 @@ class _WorkerState:
         contexts: dict[float, _BaseContext],
         max_episode_steps: int,
         randomize: bool,
+        imu_range: tuple[int, int],
+        act_range: tuple[int, int],
+        obs_noise: ObsNoise | None,
         seed_seq: np.random.SeedSequence,
     ) -> None:
         self.slots: dict[float, _SlotModel] = {}
@@ -146,7 +166,12 @@ class _WorkerState:
         self.payload_keys = tuple(contexts)
         self.max_episode_steps = max_episode_steps
         self.randomize = randomize
+        self.imu_range = imu_range
+        self.act_range = act_range
+        self.obs_noise = obs_noise
         self.rng = np.random.default_rng(seed_seq)
+        self.noise_rng = np.random.default_rng(seed_seq.spawn(1)[0])
+        self.io = Sim2Real()
 
         self.active_payload = self.payload_keys[0]
         self.cmd: tuple[float, float, float] = _COMMANDS[0]
@@ -183,6 +208,16 @@ class _WorkerState:
             d.qpos[7:] += self.rng.uniform(-0.015, 0.015, size=len(JOINTS))
             d.qvel[:] += self.rng.uniform(-0.03, 0.03, size=m.nv)
             self.pushes = self._sample_pushes()
+        # Drawn after every other draw; degenerate (k, k) ranges consume none, so off == old stream.
+        (imu_lo, imu_hi), (act_lo, act_hi) = self.imu_range, self.act_range
+        imu_k = imu_lo if imu_lo == imu_hi else int(self.rng.integers(imu_lo, imu_hi + 1))
+        act_k = act_lo if act_lo == act_hi else int(self.rng.integers(act_lo, act_hi + 1))
+        self.io = Sim2Real(
+            imu_delay_ticks=imu_k,
+            action_delay_ticks=act_k,
+            noise=self.obs_noise,
+            rng=None if self.obs_noise is None else self.noise_rng,
+        )
         mujoco.mj_forward(m, d)
 
         self.step_count = self.ep_meas_substeps = 0
@@ -192,7 +227,7 @@ class _WorkerState:
         self.start_x = float(d.xpos[hal.base_id, 0])
         self.prev_fx = 0.5 * float(d.xpos[slot.lf_id, 0] + d.xpos[slot.rf_id, 0])
         self.prev_fy = 0.5 * float(d.xpos[slot.lf_id, 1] + d.xpos[slot.rf_id, 1])
-        return build_obs(hal.read_obs(), self.prev_a, 0.0, self.cmd)
+        return build_obs(self.io.observe(hal.read_obs()), self.prev_a, 0.0, self.cmd)
 
     def _sample_pushes(self) -> list[Push]:
         """Sample up to 3 non-overlapping trunk pushes (>= 1.5 s apart) in random directions."""
@@ -218,7 +253,9 @@ class _WorkerState:
 
         a_clipped = np.clip(np.asarray(action, dtype=np.float64), -1.0, 1.0)
         t_rel = max(0.0, float(d.time) - ctx.t0)
-        hal.apply_targets(apply_residual(base_targets(t_rel, self.cmd, ctx.gaits), a_clipped))
+        cmd = self.io.command(apply_residual(base_targets(t_rel, self.cmd, ctx.gaits), a_clipped))
+        if cmd is not None:
+            hal.apply_targets(cmd)
 
         peak_pct = sq_ratio_sum = 0.0
         self_col = fell = False
@@ -287,7 +324,9 @@ class _WorkerState:
 
         self.ep_return += reward
         self.prev_a[:] = a_clipped
-        final_obs = next_obs = build_obs(obs_hal, self.prev_a, t_rel_next, self.cmd)
+        final_obs = next_obs = build_obs(
+            self.io.observe(obs_hal), self.prev_a, t_rel_next, self.cmd
+        )
 
         episodes: list[dict[str, Any]] = []
         if terminated or truncated:
@@ -331,11 +370,17 @@ def _make_workers(
     payloads_kg: tuple[float, ...],
     max_episode_steps: int,
     randomize: bool,
+    imu_range: tuple[int, int],
+    act_range: tuple[int, int],
+    obs_noise: ObsNoise | None,
     seed_seqs: list[np.random.SeedSequence],
 ) -> list[_WorkerState]:
     """One _WorkerState per seed, all sharing freshly built per-payload base contexts."""
     contexts = {float(delta): _build_base_context(float(delta)) for delta in payloads_kg}
-    return [_WorkerState(contexts, max_episode_steps, randomize, seq) for seq in seed_seqs]
+    return [
+        _WorkerState(contexts, max_episode_steps, randomize, imu_range, act_range, obs_noise, seq)
+        for seq in seed_seqs
+    ]
 
 
 def _apply(worker: _WorkerState, op: str, arg: Any) -> Any:
@@ -345,6 +390,7 @@ def _apply(worker: _WorkerState, op: str, arg: Any) -> Any:
     if op == "reset":
         if arg is not None:
             worker.rng = np.random.default_rng(arg)
+            worker.noise_rng = np.random.default_rng(arg.spawn(1)[0])
         return worker.reset_episode()
     raise ValueError(f"Unknown worker command: {op!r}")
 
@@ -366,7 +412,16 @@ def _mp_worker_loop(conn: Any, *worker_args: Any) -> None:
 
 
 class VecDuckEnv:
-    """Vectorized MuJoCo C environment using a thread or spawn process worker pool."""
+    """Vectorized MuJoCo C environment using a thread or spawn process worker pool.
+
+    Sim2real stress: `imu_delay_range` and `action_delay_range` are inclusive `(lo, hi)`
+    control-tick ranges; each reset samples one delay per range from the env RNG, regardless of
+    `randomize`, whenever `lo != hi` (a `(k, k)` range uses `k` and draws nothing, so the default
+    `(0, 0)` leaves the RNG stream unchanged). `obs_noise` draws from a dedicated child RNG stream
+    (`noise_rng`) so toggling noise perturbs policy observations only and never shifts
+    `randomize=True` episode sequences; rewards and termination always use noise-free, undelayed
+    state.
+    """
 
     def __init__(
         self,
@@ -378,6 +433,9 @@ class VecDuckEnv:
         payloads_kg: tuple[float, ...] = _DEFAULT_PAYLOADS,
         num_workers: int | None = None,
         use_mp: bool = False,
+        imu_delay_range: tuple[int, int] = (0, 0),
+        action_delay_range: tuple[int, int] = (0, 0),
+        obs_noise: ObsNoise | None = None,
     ) -> None:
         if num_envs < 1:
             raise ValueError(f"num_envs must be >= 1, got {num_envs}")
@@ -387,6 +445,10 @@ class VecDuckEnv:
             raise ValueError("payloads_kg must not be empty")
         if num_workers is not None and num_workers < 1:
             raise ValueError(f"num_workers must be >= 1, got {num_workers}")
+        imu_range = _validate_delay_range(imu_delay_range, "imu_delay_range")
+        act_range = _validate_delay_range(action_delay_range, "action_delay_range")
+        if obs_noise is not None and not isinstance(obs_noise, ObsNoise):
+            raise TypeError(f"obs_noise must be ObsNoise or None, got {type(obs_noise).__name__}")
 
         self.num_envs = int(num_envs)
         self.max_episode_steps = int(max_episode_steps)
@@ -409,7 +471,14 @@ class VecDuckEnv:
         self._mp_conns: list[Any] = []
         self._mp_procs: list[Any] = []
         self._mp_slices: list[slice] = []
-        worker_args = (tuple(payloads_kg), self.max_episode_steps, self.randomize)
+        worker_args = (
+            tuple(payloads_kg),
+            self.max_episode_steps,
+            self.randomize,
+            imu_range,
+            act_range,
+            obs_noise,
+        )
 
         if not self._use_mp:
             self._workers = _make_workers(*worker_args, child_seqs)

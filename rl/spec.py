@@ -1,11 +1,13 @@
+# SPDX-License-Identifier: Apache-2.0
 """Frozen RL observation, command, and residual action contract."""
 
 from __future__ import annotations
 
 import math
+from collections import deque
 from collections.abc import Mapping, Sequence
-from dataclasses import dataclass
-from typing import TYPE_CHECKING, Any
+from dataclasses import dataclass, replace
+from typing import TYPE_CHECKING, Any, TypeVar
 
 import numpy as np
 
@@ -15,6 +17,8 @@ if TYPE_CHECKING:
     import mujoco
 
     from sim.gait import ReferenceGait
+
+_T = TypeVar("_T")
 
 LEG_IDX: tuple[int, ...] = (0, 1, 2, 3, 4, 11, 12, 13, 14, 15)
 _LEG_IDX_ARR = np.asarray(LEG_IDX, dtype=np.intp)
@@ -184,3 +188,87 @@ def apply_residual(base_targets: Mapping[str, float], action: np.ndarray) -> dic
             raise ValueError(f"Missing leg joint in base_targets: {joint!r}")
         targets[joint] = require_real(base_targets[joint], joint) + float(delta)
     return targets
+
+
+def _require_nonneg_int(value: int, name: str) -> int:
+    if isinstance(value, bool) or not isinstance(value, int) or value < 0:
+        raise ValueError(f"{name} must be a non-negative int, got {value!r}")
+    return value
+
+
+@dataclass(frozen=True)
+class ObsNoise:
+    """Zero-mean Gaussian std per IMU/encoder field (gravity, gyro, qpos, qvel)."""
+
+    gravity: float = 0.0
+    gyro: float = 0.0
+    qpos: float = 0.0
+    qvel: float = 0.0
+
+    def __post_init__(self) -> None:
+        for name in ("gravity", "gyro", "qpos", "qvel"):
+            val = require_real(getattr(self, name), f"ObsNoise.{name}", lo=0.0)
+            object.__setattr__(self, name, val)
+
+    def apply(self, obs: Obs, rng: np.random.Generator) -> Obs:
+        """Return `obs` with Gaussian noise in fixed field order; IMU is required.
+
+        Only `gravity`, `gyro`, `qpos`, and `qvel` are perturbed; `t`, `torque`, `root_z`, and
+        `trunk_up_z` stay untouched ground truth (`runtime.loop` tilt safety reads `obs.gravity`).
+        """
+        if obs.gravity is None or obs.gyro is None:
+            raise ValueError("obs.gravity and obs.gyro are required for ObsNoise.apply")
+        updates: dict[str, np.ndarray] = {}
+        for name in ("gravity", "gyro", "qpos", "qvel"):
+            sigma = getattr(self, name)
+            if sigma != 0.0:
+                clean = getattr(obs, name)
+                updates[name] = clean + rng.normal(0.0, sigma, size=clean.shape)
+        return replace(obs, **updates) if updates else obs
+
+
+class Sim2Real:
+    """Per-rollout I/O channel: noisy, IMU-lagged observations and lagged actuator commands."""
+
+    def __init__(
+        self,
+        *,
+        imu_delay_ticks: int = 0,
+        action_delay_ticks: int = 0,
+        noise: ObsNoise | None = None,
+        rng: np.random.Generator | None = None,
+    ) -> None:
+        imu_ticks = _require_nonneg_int(imu_delay_ticks, "imu_delay_ticks")
+        act_ticks = _require_nonneg_int(action_delay_ticks, "action_delay_ticks")
+        if noise is not None:
+            if not isinstance(noise, ObsNoise):
+                raise TypeError(f"noise must be ObsNoise or None, got {type(noise).__name__}")
+            if rng is None:
+                raise ValueError("rng is required when noise is provided")
+        self._noise = noise
+        self._rng = rng
+        self._imu: deque[Obs] = deque(maxlen=imu_ticks + 1)
+        self._act: deque[Any] = deque([None] * act_ticks)
+
+    def observe(self, live: Obs) -> Obs:
+        """Sample sensor noise and lag gravity/gyro by `imu_delay_ticks`.
+
+        `t`, `torque`, `root_z`, and `trunk_up_z` remain ground truth so `runtime.loop` tilt
+        safety (`check_tilt=True`) sees the perturbed/lagged IMU via `obs.gravity`.
+        """
+        obs = live if self._noise is None else self._noise.apply(live, self._rng)
+        if self._imu.maxlen == 1:
+            return obs
+        if not self._imu:
+            self._imu.extend([obs] * self._imu.maxlen)
+        else:
+            self._imu.append(obs)
+        lag = self._imu[0]
+        return obs if lag is obs else replace(obs, gravity=lag.gravity, gyro=lag.gyro)
+
+    def command(self, targets: _T) -> _T | None:
+        """Delay commands by `action_delay_ticks`; returns `None` for the initial hold ticks."""
+        if not self._act:
+            return targets
+        self._act.append(targets)
+        return self._act.popleft()
