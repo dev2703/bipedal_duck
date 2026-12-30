@@ -4,8 +4,8 @@
     python -m scripts.render_cad [--mass-props cad/out/mass_props.json] [--sku edge] [--out ...]
 
 Uses ``mujoco.Renderer`` (OpenGL); if no GL context is available it falls back on stderr to a
-pure-numpy orthographic point splat written next to it as ``<stem>_fallback.png``, so a
-tracked ``hero.png`` is never overwritten.
+pure-numpy orthographic point splat written next to it as ``<stem>_fallback.png``, so an
+existing ``cad_hero.png`` is never overwritten.
 """
 
 import argparse
@@ -18,7 +18,7 @@ import numpy as np
 from sim.cad_payload import MASS_PROPS_PATH, build_cad_model
 from sim.png import encode_png
 
-HERO_PATH = Path("blender/out/hero.png")
+HERO_PATH = Path("blender/out/cad_hero.png")
 WIDTH, HEIGHT = 960, 720
 AZIMUTH_DEG, ELEVATION_DEG, DISTANCE_M = 135.0, -20.0, 0.9
 

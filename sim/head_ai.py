@@ -1,10 +1,11 @@
+# SPDX-License-Identifier: Apache-2.0
 """Sensory head model, camera/bearing perception, and antenna-safe expressions."""
 
 from __future__ import annotations
 
 import contextlib
 import math
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from typing import NamedTuple
 
 import mujoco
@@ -38,8 +39,12 @@ def build_head_model(
     mg90s_est: bool = True,
     trunk_delta_kg: float = 0.0,
     head_delta_kg: float = 0.0,
+    spec_hook: Callable[[mujoco.MjSpec], None] | None = None,
 ) -> mujoco.MjModel:
-    """Build Mode B model with head_cam, gaze_target mocap sphere, and optional MG90S est."""
+    """Build Mode B model with head_cam, gaze_target mocap sphere, and optional MG90S est.
+
+    ``spec_hook`` runs on the spec after the head hook (e.g. to apply a visual scene).
+    """
 
     def _hook(spec: mujoco.MjSpec) -> None:
         rot = zero_pose_rotations(spec, ["head_assembly"])["head_assembly"]
@@ -69,6 +74,8 @@ def build_head_model(
                 if jnt.name in ANTENNA_ORDER:
                     jnt.armature = MG90S_ARMATURE_EST
                     jnt.frictionloss = MG90S_FRICTIONLOSS_EST
+        if spec_hook is not None:
+            spec_hook(spec)
 
     return build_model("position", trunk_delta_kg, head_delta_kg, spec_hook=_hook)
 

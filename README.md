@@ -20,7 +20,8 @@ make gait        # run clean-room reference gait inspection + open-loop Mode B p
 make rl_train    # run CPU-only Modal PPO training & export ONNX/JSON artifacts
 make rl_eval     # evaluate ONNX policy through SimHAL deployment-path gates
 make rl_stress   # run report-only RL latency, obs-noise, CAD-head & push stress suite
-make cad         # export clean-room CAD, run 20-gate fit/wall checks, & render hero
+make cad         # export clean-room CAD, run 20-gate fit/wall checks, & render cad_hero
+make render      # render 1280x720 PBR studio hero.png & walking showcase.mp4 (Filament/GL)
 make electronics # run Slice 4/8 power budget, KiCad ERC/PCBA DRC, and Pico 2 checks
 make pcba        # alias for make electronics (carrier PCB DRC, SVG, and IPC table)
 make head-act    # run Slice 6 head expression stall gates + ACT gaze lab

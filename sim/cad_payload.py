@@ -130,6 +130,21 @@ def _shell_hook(
     return hook
 
 
+def _chain(
+    *hooks: Callable[[mujoco.MjSpec], None] | None,
+) -> Callable[[mujoco.MjSpec], None] | None:
+    """Compose the given spec hooks in order, skipping ``None``; ``None`` if none remain."""
+    active = [h for h in hooks if h is not None]
+    if len(active) < 2:
+        return active[0] if active else None
+
+    def hook(spec: mujoco.MjSpec) -> None:
+        for h in active:
+            h(spec)
+
+    return hook
+
+
 def build_cad_model(
     mode: Literal["motor", "position"] = "position",
     sku: Literal["base", "edge"] = "base",
@@ -138,13 +153,15 @@ def build_cad_model(
     shells: bool = True,
     shell_dir: str | Path | None = None,
     require_shells: bool = False,
+    spec_hook: Callable[[mujoco.MjSpec], None] | None = None,
 ) -> mujoco.MjModel:
     """Compile the duck with the CAD torso bay (``sku``) and sensory head mass/CoM/inertia.
 
     With ``shells`` the STL meshes that exist (Blender shell preferred) are attached as
     visual-only geoms (``contype=conaffinity=0``, zero mass); missing STLs are skipped unless
     ``require_shells`` (then ``FileNotFoundError``). ``shell_dir`` defaults to ``blender/out``
-    beside the ``cad/`` folder that holds ``mass_props_path``.
+    beside the ``cad/`` folder that holds ``mass_props_path``. ``spec_hook`` runs on the spec after
+    the shells are attached, so it can restyle them (e.g. PBR materials).
     """
     if sku not in ("base", "edge"):
         raise ValueError(f"Unsupported sku: {sku}")
@@ -154,7 +171,8 @@ def build_cad_model(
     base_dir = mass_props_path.parent
     shell_dir = Path(shell_dir) if shell_dir else base_dir.parent.parent / "blender/out"
     names = (f"torso_{sku}", "head")
-    hook = _shell_hook(props, names, shell_dir, base_dir, require_shells) if shells else None
+    shell_hook = _shell_hook(props, names, shell_dir, base_dir, require_shells) if shells else None
+    hook = _chain(shell_hook, spec_hook)
     return build_model(
         mode,
         trunk_delta_kg=trunk["mass_kg"],
