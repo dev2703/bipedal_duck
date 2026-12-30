@@ -5,9 +5,9 @@ import argparse
 import math
 from pathlib import Path
 
-from rl.eval_sim2sim import ScenarioResult, run_stress_suite, run_suite
+from rl.eval_sim2sim import run_stress_suite, run_suite
+from rl.model_card import format_text_table
 from rl.policy import load_policy
-from sim.rollout import MAX_PEAK_PCT, MAX_RMS_PCT
 
 DEFAULT_POLICY = Path(__file__).resolve().parents[1] / "rl" / "artifacts" / "policy.onnx"
 HONESTY_NOTE = (
@@ -23,23 +23,6 @@ STRESS_NOTE = (
 )
 
 
-def _notes(r: ScenarioResult) -> str:
-    notes = [
-        label
-        for label, bad in (("fell", r.fell), ("self-collision", r.self_col), ("warnings", r.warned))
-        if bad
-    ]
-    if r.peak_pct >= MAX_PEAK_PCT:
-        notes.append(f"peak@{r.peak_joint}")
-    if r.rms_pct >= MAX_RMS_PCT:
-        notes.append(f"rms@{r.rms_joint}")
-    if not r.passed and not notes:
-        notes.append("short of min upright/dist_x")
-    if not r.gating:
-        notes.append("not gated")
-    return ", ".join(notes)
-
-
 def run_lab(policy_path: Path, duration_s: float, *, stress: bool = False) -> int:
     """Print the scenario table; return 0 iff every gating scenario passes."""
     if isinstance(duration_s, bool) or not math.isfinite(duration_s) or duration_s <= 0.0:
@@ -48,12 +31,7 @@ def run_lab(policy_path: Path, duration_s: float, *, stress: bool = False) -> in
         raise SystemExit(f"policy artifact not found: {policy_path}. Run `make rl_train` first.")
     suite = run_stress_suite if stress else run_suite
     results = suite(load_policy(policy_path), duration_s=duration_s)
-    print(f"{'Scenario':<20} | Pass | Upright(s) | DistX(m) | Peak% | RMS% | Notes")
-    for r in results:
-        print(
-            f"{r.name:<20} | {'PASS' if r.passed else 'FAIL':<4} | {r.upright_s:10.2f} | "
-            f"{r.dist_x_m:8.3f} | {r.peak_pct:5.1f} | {r.rms_pct:4.1f} | {_notes(r)}"
-        )
+    print(format_text_table(results))
     print(STRESS_NOTE if stress else HONESTY_NOTE)
     return 0 if all(r.passed for r in results if r.gating) else 1
 

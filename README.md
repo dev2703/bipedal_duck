@@ -20,6 +20,7 @@ make gait        # run clean-room reference gait inspection + open-loop Mode B p
 make rl_train    # run CPU-only Modal PPO training & export ONNX/JSON artifacts
 make rl_eval     # evaluate ONNX policy through SimHAL deployment-path gates
 make rl_stress   # run report-only RL latency, obs-noise, CAD-head & push stress suite
+make rl_publish  # verify parity/gates, stage allowlist (no ckpt.pt), & push to HF Hub
 make cad         # export clean-room CAD, run 20-gate fit/wall checks, & render cad_hero
 make render      # render 1280x720 PBR studio hero.png & walking showcase.mp4 (Filament/GL)
 make electronics # run Slice 4/8 power budget, KiCad ERC/PCBA DRC, and Pico 2 checks
@@ -33,7 +34,7 @@ make commission  # show hardware commissioning CLI (zero / imu / wiggle / replay
 
 ## Architecture & Docs
 
-- [docs/ADR-0001.md](docs/ADR-0001.md): Architecture decisions, quantitative gates, and Slices 0–9b definitions of done (incl. Modal + W&B sim2real Pareto results).
+- [docs/ADR-0001.md](docs/ADR-0001.md): Architecture decisions, quantitative gates, and Slices 0–9c definitions of done (incl. Modal + W&B Pareto results & HF Hub publisher).
 - [docs/PCBA.md](docs/PCBA.md): 4-layer carrier PCB stackup, IPC-2221 sizing, Slice 8a `NOT ORDERABLE` gate, D1–D5 roadmap, and first-article bench checklist.
 - [docs/WIRING.md](docs/WIRING.md): Electrical harness, canonical STS3215 IDs (`10–14`, `20–24`, `30–33`), RP2350 E9 pull-ups, and bench safety tests.
 - [docs/BRINGUP.md](docs/BRINGUP.md): Step-by-step mechanical, servo ID, commissioning (`zero`/`imu`/`wiggle`/`replay`), and stand-first bring-up runbook (verified in simulation and test doubles only; physical hardware unverified).
