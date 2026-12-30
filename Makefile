@@ -48,7 +48,7 @@ gait: assets
 	uv run --locked python -m scripts.gait_lab
 
 rl_train: assets
-	modal run rl/train_modal.py
+	modal run rl/train_modal.py --profile stress --resume --deadline-s 780
 
 rl_eval: assets
 	uv run --locked --group rl python -m scripts.rl_lab

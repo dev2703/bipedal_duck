@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: Apache-2.0
 """Tests for the frozen RL contract (rl.spec), VecDuckEnv (rl.env), and ONNX export."""
 
 import json
@@ -36,6 +37,7 @@ from rl.train_modal import ARTIFACTS_DIR, _compute_gae, _parse_args
 from sim.duck import build_model
 from sim.hal import ANTENNA_JOINTS, CROUCH_POSE, HEAD_JOINTS, JOINTS, RAMP_S, Obs, SimHAL
 from sim.lqr import settle
+from sim.rollout import PUSH_DUR_S
 
 # 41-dim obs layout: proj_g | gyro | leg_q - crouch | leg_qd | prev_a | phase(sin, cos) | cmd.
 Q, QD, PREV, PHASE, CMD = slice(6, 16), slice(16, 26), slice(26, 36), slice(36, 38), slice(38, 41)
@@ -503,11 +505,11 @@ def test_sim2real_rejects_noise_without_rng_and_non_obs_noise() -> None:
 # --- rl.env.VecDuckEnv -------------------------------------------------------------------------
 
 
-def _rollout(env: VecDuckEnv, steps: int) -> list:
+def _rollout(env: VecDuckEnv, steps: int, amp: float = 1.0) -> list:
     rng = np.random.default_rng(11)
     out = [env.reset(seed=0)]
     for _ in range(steps):
-        obs, rew, term, trunc, info = env.step(rng.uniform(-1.0, 1.0, (env.num_envs, ACTION_DIM)))
+        obs, rew, term, trunc, info = env.step(rng.uniform(-amp, amp, (env.num_envs, ACTION_DIM)))
         out += [obs, rew, term, trunc, info["final_obs"]]
         out.append(json.dumps(info["episodes"], sort_keys=True))
     return out
@@ -851,6 +853,144 @@ _HALF_ACTION = {"a_clipped": np.full(ACTION_DIM, 0.5), "prev_a": np.full(ACTION_
 )
 def test_compute_reward_pure_terms(kw: dict, expected: float) -> None:
     assert _compute_reward(**kw) == pytest.approx(expected, abs=1e-9)
+
+
+# --- VecDuckEnv training-recipe knobs (push duration, noise scale, action-rate weight) ---------
+
+_LONG = {"max_episode_steps": 400, "randomize": True, **FAST}  # 8 s horizon: all 3 push windows
+
+
+def _push_draws(env: VecDuckEnv, resets: int) -> list[list]:
+    """Every worker's sampled pushes across `resets` unseeded resets (no stepping)."""
+    out = []
+    for _ in range(resets):
+        env.reset()
+        out += [list(w.pushes) for w in env._workers]
+    return out
+
+
+def _rng_states(env: VecDuckEnv, attr: str = "rng") -> list:
+    return [getattr(w, attr).bit_generator.state for w in env._workers]
+
+
+def test_env_recipe_knob_defaults_are_bitwise_identity() -> None:
+    kw = {**_LONG, "obs_noise": _NOISE}
+    explicit = {
+        "push_dur_range": (PUSH_DUR_S, PUSH_DUR_S),
+        "noise_scale_range": (1.0, 1.0),
+        "action_rate_w": 0.15,
+    }
+    with VecDuckEnv(2, **kw) as base, VecDuckEnv(2, **explicit, **kw) as env:
+        _assert_same(_rollout(env, 12), _rollout(base, 12))
+        _assert_same(_clean_signals(env, 12), _clean_signals(base, 12))
+        draws = _push_draws(env, 3)
+        assert draws == _push_draws(base, 3) and all(len(ps) == 3 for ps in draws)
+        for attr in ("rng", "noise_rng"):
+            assert _rng_states(env, attr) == _rng_states(base, attr)
+
+
+def test_env_push_dur_range_spans_interval_and_degenerate_draws_nothing() -> None:
+    with (
+        VecDuckEnv(2, **_LONG) as base,
+        VecDuckEnv(2, push_dur_range=(0.20, 0.20), **_LONG) as fixed,
+        VecDuckEnv(2, push_dur_range=(0.15, 0.25), **_LONG) as wide,
+    ):
+        want, got, spread = (_push_draws(e, 8) for e in (base, fixed, wide))
+        states = [_rng_states(e) for e in (base, fixed, wide)]
+    assert all(len(ps) == 3 for ps in want + got + spread)
+    # Degenerate: identical starts/forces and RNG stream, only the duration changes.
+    assert [[(p.start_s, p.force_xy) for p in ps] for ps in got] == [
+        [(p.start_s, p.force_xy) for p in ps] for ps in want
+    ]
+    assert {p.duration_s for ps in got for p in ps} == {0.20}
+    assert {p.duration_s for ps in want for p in ps} == {PUSH_DUR_S}
+    assert states[1] == states[0]
+    durs = [p.duration_s for ps in spread for p in ps]
+    assert len(durs) == 48 and all(0.15 < d < 0.25 for d in durs)
+    assert min(durs) < 0.17 and max(durs) > 0.23
+    assert states[2] != states[0]  # positive control: a real range draws per push
+
+
+def test_env_noise_scale_range_draws_from_noise_rng_only() -> None:
+    kw = {**_LONG, "obs_noise": _NOISE}
+    with VecDuckEnv(2, **kw) as unit, VecDuckEnv(2, noise_scale_range=(0.0, 1.25), **kw) as env:
+        _assert_same(_clean_signals(env, 12), _clean_signals(unit, 12))
+        assert not np.array_equal(env.reset(seed=0), unit.reset(seed=0))
+        scales = []
+        for _ in range(6):
+            env.reset()
+            unit.reset()
+            for w in env._workers:
+                ratio = [getattr(w.io._noise, f) / getattr(_NOISE, f) for f in _NOISE_FIELDS]
+                np.testing.assert_allclose(ratio, ratio[0], rtol=1e-12)
+                scales.append(ratio[0])
+        assert _rng_states(env) == _rng_states(unit)
+        assert _rng_states(env, "noise_rng") != _rng_states(unit, "noise_rng")
+    assert all(0.0 <= s <= 1.25 for s in scales) and max(scales) - min(scales) > 0.3
+
+    zero = {**kw, "noise_scale_range": (0.0, 0.0)}
+    with VecDuckEnv(2, **_LONG) as clean, VecDuckEnv(2, **zero) as env:
+        _assert_same(_rollout(env, 12), _rollout(clean, 12))
+
+
+def test_compute_reward_action_rate_weight_scales_only_action_changes() -> None:
+    moved = {**_REWARD_STAND, "a_clipped": np.full(ACTION_DIM, 0.5)}
+    held = {**_REWARD_STAND, **_HALF_ACTION}
+    rate_sq = ACTION_DIM * 0.5**2
+    low, high = _compute_reward(**moved), _compute_reward(**moved, action_rate_w=0.40)
+    assert high < low and high == pytest.approx(low - 0.25 * rate_sq, abs=1e-9)
+    assert _compute_reward(**held, action_rate_w=0.40) == _compute_reward(**held)
+
+
+def test_env_action_rate_w_reaches_reward() -> None:
+    kw = {"randomize": False, **FAST}
+    act = np.full((1, ACTION_DIM), 0.5)
+    with VecDuckEnv(1, **kw) as base, VecDuckEnv(1, action_rate_w=0.40, **kw) as env:
+        base.reset(seed=0)
+        env.reset(seed=0)
+        obs0, rew0, *_ = base.step(act)
+        obs1, rew1, *_ = env.step(act)
+    np.testing.assert_array_equal(obs1, obs0)
+    assert rew1[0] == pytest.approx(rew0[0] - 0.25 * ACTION_DIM * 0.5**2, abs=1e-5)
+
+
+_BAD_REAL_RANGES = ((0.3, 0.2), (math.nan, 0.2), (0.1, math.inf), (True, 0.2), (0.1,), "ab", 0.2)
+_BAD_KNOBS = [
+    *(("push_dur_range", b) for b in ((0.0, 0.2), (-0.1, 0.2), *_BAD_REAL_RANGES)),
+    *(("noise_scale_range", b) for b in ((-0.1, 1.0), (0.1, 0.2, 0.3), *_BAD_REAL_RANGES)),
+    *(("action_rate_w", b) for b in (-0.1, math.nan, math.inf, True, "0.1", None)),
+]
+
+
+@pytest.mark.parametrize(("arg", "bad"), _BAD_KNOBS, ids=[f"{a}={b!r}" for a, b in _BAD_KNOBS])
+def test_env_rejects_bad_recipe_knobs_before_workers(monkeypatch, arg: str, bad) -> None:
+    def boom(*_a, **_k):
+        raise AssertionError("workers built before validation")
+
+    monkeypatch.setattr("rl.env._make_workers", boom)
+    monkeypatch.setattr("rl.env.mp.get_context", boom)
+    for use_mp in (True, False):
+        with pytest.raises(ValueError, match=arg):
+            VecDuckEnv(1, use_mp=use_mp, **{arg: bad})
+
+
+def test_env_spawn_matches_thread_with_recipe_knobs() -> None:
+    kw = {
+        "max_episode_steps": 100,  # 110 steps cross the first push window and an auto-reset
+        "randomize": True,
+        "imu_delay_range": (0, 2),
+        "action_delay_range": (0, 1),
+        "obs_noise": _NOISE,
+        "push_dur_range": (0.15, 0.25),
+        "noise_scale_range": (0.0, 1.25),
+        "action_rate_w": 0.40,
+        **FAST,
+    }
+    with VecDuckEnv(2, use_mp=True, **kw) as mp_env, VecDuckEnv(2, **kw) as th_env:
+        got, want = _rollout(mp_env, 110, amp=0.2), _rollout(th_env, 110, amp=0.2)
+    eps = [e for x in want if isinstance(x, str) for e in json.loads(x)]
+    assert any(e["length"] == 100 for e in eps)  # a full episode outlived every push window
+    _assert_same(got, want)
 
 
 # --- rl.train_modal (GAE + CLI are numpy-only; train_ppo needs torch) ------------------------

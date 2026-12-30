@@ -8,7 +8,7 @@ cross-engine sim-to-sim transfer test.
 from collections.abc import Sequence
 from typing import NamedTuple
 
-from rl.spec import COMMANDS, ObsNoise, make_reference_gaits
+from rl.spec import CAD_HEAD_KG, COMMANDS, STRESS_NOISE, ObsNoise, make_reference_gaits
 from runtime.loop import Policy, run
 from runtime.sim_robot import SimRobot
 from sim.duck import build_model
@@ -32,10 +32,6 @@ SCENARIO_STAND = "stand +0g"
 SCENARIO_WALK = "walk vx=0.1 +0g"
 SCENARIO_PUSH = "walk +0g + pushes"
 SCENARIO_HEAD_100G = "walk +100g"
-STRESS_NOISE = ObsNoise(
-    gravity=0.05, gyro=0.10, qpos=0.03, qvel=0.10
-)  # est. MuJoCo Playground (Apache-2.0) / nominal sensor-noise scale; bench-unverified
-CAD_HEAD_KG = 0.0766  # est. head mass_kg from make cad (76.55 g), point payload
 STRESS_PUSH_S = 0.20
 STRESS_PUSH_TIMES = (PUSH_X_T, PUSH_Y_T)
 

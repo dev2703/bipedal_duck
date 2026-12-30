@@ -31,7 +31,7 @@ from rl.spec import (
 )
 from sim.duck import build_model
 from sim.gait import ReferenceGait
-from sim.hal import JOINTS, RAMP_S, STALL_ARR, SimHAL
+from sim.hal import JOINTS, RAMP_S, STALL_ARR, SimHAL, require_real
 from sim.lqr import settle
 from sim.rollout import PUSH_DUR_S, PUSH_N, Push, is_fallen, push_at
 
@@ -53,6 +53,26 @@ def _validate_delay_range(pair: tuple[int, int], name: str) -> tuple[int, int]:
     ):
         raise ValueError(f"{name} must be (lo, hi) ints with 0 <= lo <= hi, got {pair!r}")
     return int(pair[0]), int(pair[1])
+
+
+def _validate_real_range(
+    pair: tuple[float, float],
+    name: str,
+    *,
+    lo_min: float,
+    strict_lo: bool,
+) -> tuple[float, float]:
+    """Return `pair` as (lo, hi) finite reals with lo_min <(=) lo <= hi."""
+    if isinstance(pair, (str, bytes)) or not isinstance(pair, Sequence) or len(pair) != 2:
+        raise ValueError(f"{name} must be (lo, hi) finite reals, got {pair!r}")
+    lo = require_real(
+        pair[0],
+        f"{name}[0]",
+        lo=None if strict_lo else lo_min,
+        gt=lo_min if strict_lo else None,
+    )
+    hi = require_real(pair[1], f"{name}[1]", lo=lo)
+    return lo, hi
 
 
 @dataclass
@@ -99,6 +119,7 @@ def _compute_reward(
     mean_tau_sq: float,
     new_peak_excess: float,
     terminated: bool,
+    action_rate_w: float = 0.15,
 ) -> float:
     """Stage-7 per-step reward; termination overrides every shaping term."""
     if terminated:
@@ -131,7 +152,7 @@ def _compute_reward(
     )
     p_rms = 6.0 * max(0.0, ep_rms_ratio - 0.26) + 18.0 * (max(0.0, ep_rms_ratio - 0.285) ** 2)
     p_torque = 0.35 * mean_tau_sq
-    p_action_rate = 0.15 * float(np.sum((a_clipped - prev_a) ** 2))
+    p_action_rate = action_rate_w * float(np.sum((a_clipped - prev_a) ** 2))
     p_yaw = 0.15 * (yaw_rate**2)
     return max(
         -12.0,
@@ -151,6 +172,9 @@ class _WorkerState:
         imu_range: tuple[int, int],
         act_range: tuple[int, int],
         obs_noise: ObsNoise | None,
+        push_dur_range: tuple[float, float],
+        noise_scale_range: tuple[float, float],
+        action_rate_w: float,
         seed_seq: np.random.SeedSequence,
     ) -> None:
         self.slots: dict[float, _SlotModel] = {}
@@ -169,6 +193,9 @@ class _WorkerState:
         self.imu_range = imu_range
         self.act_range = act_range
         self.obs_noise = obs_noise
+        self.push_dur_range = push_dur_range
+        self.noise_scale_range = noise_scale_range
+        self.action_rate_w = action_rate_w
         self.rng = np.random.default_rng(seed_seq)
         self.noise_rng = np.random.default_rng(seed_seq.spawn(1)[0])
         self.io = Sim2Real()
@@ -212,11 +239,22 @@ class _WorkerState:
         (imu_lo, imu_hi), (act_lo, act_hi) = self.imu_range, self.act_range
         imu_k = imu_lo if imu_lo == imu_hi else int(self.rng.integers(imu_lo, imu_hi + 1))
         act_k = act_lo if act_lo == act_hi else int(self.rng.integers(act_lo, act_hi + 1))
+        noise = self.obs_noise
+        if noise is not None:
+            n_lo, n_hi = self.noise_scale_range
+            if n_lo != n_hi or n_lo != 1.0:
+                scale = n_lo if n_lo == n_hi else float(self.noise_rng.uniform(n_lo, n_hi))
+                noise = ObsNoise(
+                    gravity=noise.gravity * scale,
+                    gyro=noise.gyro * scale,
+                    qpos=noise.qpos * scale,
+                    qvel=noise.qvel * scale,
+                )
         self.io = Sim2Real(
             imu_delay_ticks=imu_k,
             action_delay_ticks=act_k,
-            noise=self.obs_noise,
-            rng=None if self.obs_noise is None else self.noise_rng,
+            noise=noise,
+            rng=None if noise is None else self.noise_rng,
         )
         mujoco.mj_forward(m, d)
 
@@ -231,15 +269,17 @@ class _WorkerState:
 
     def _sample_pushes(self) -> list[Push]:
         """Sample up to 3 non-overlapping trunk pushes (>= 1.5 s apart) in random directions."""
-        latest = self.max_episode_steps * _CTRL_DT - PUSH_DUR_S
+        dur_lo, dur_hi = self.push_dur_range
+        latest = self.max_episode_steps * _CTRL_DT - dur_hi
         pushes = []
         # The last two windows bracket the eval push times without hardcoding exact timestamps.
         for lo, hi in ((1.0, 1.5), (3.0, 3.6), (5.6, 6.2)):
             if lo <= latest:
                 start = float(self.rng.uniform(lo, min(hi, latest)))
                 angle = 2.0 * math.pi * float(self.rng.random())
+                dur = dur_lo if dur_lo == dur_hi else float(self.rng.uniform(dur_lo, dur_hi))
                 force = (PUSH_N * math.cos(angle), PUSH_N * math.sin(angle))
-                pushes.append(Push(start, PUSH_DUR_S, force))
+                pushes.append(Push(start, dur, force))
         return pushes
 
     def step_episode(
@@ -320,6 +360,7 @@ class _WorkerState:
             mean_tau_sq=sq_ratio_sum / SUBSTEPS,
             new_peak_excess=max(0.0, (capped_now - capped_prev) / 100.0),
             terminated=terminated,
+            action_rate_w=self.action_rate_w,
         )
 
         self.ep_return += reward
@@ -373,12 +414,26 @@ def _make_workers(
     imu_range: tuple[int, int],
     act_range: tuple[int, int],
     obs_noise: ObsNoise | None,
+    push_dur_range: tuple[float, float],
+    noise_scale_range: tuple[float, float],
+    action_rate_w: float,
     seed_seqs: list[np.random.SeedSequence],
 ) -> list[_WorkerState]:
     """One _WorkerState per seed, all sharing freshly built per-payload base contexts."""
     contexts = {float(delta): _build_base_context(float(delta)) for delta in payloads_kg}
     return [
-        _WorkerState(contexts, max_episode_steps, randomize, imu_range, act_range, obs_noise, seq)
+        _WorkerState(
+            contexts,
+            max_episode_steps,
+            randomize,
+            imu_range,
+            act_range,
+            obs_noise,
+            push_dur_range,
+            noise_scale_range,
+            action_rate_w,
+            seq,
+        )
         for seq in seed_seqs
     ]
 
@@ -420,7 +475,9 @@ class VecDuckEnv:
     `(0, 0)` leaves the RNG stream unchanged). `obs_noise` draws from a dedicated child RNG stream
     (`noise_rng`) so toggling noise perturbs policy observations only and never shifts
     `randomize=True` episode sequences; rewards and termination always use noise-free, undelayed
-    state.
+    state. `push_dur_range` widens randomized push durations `(lo, hi)` in seconds,
+    `noise_scale_range` scales `obs_noise` per episode from `noise_rng`, and `action_rate_w`
+    weights the action-rate reward penalty.
     """
 
     def __init__(
@@ -436,6 +493,9 @@ class VecDuckEnv:
         imu_delay_range: tuple[int, int] = (0, 0),
         action_delay_range: tuple[int, int] = (0, 0),
         obs_noise: ObsNoise | None = None,
+        push_dur_range: tuple[float, float] = (PUSH_DUR_S, PUSH_DUR_S),
+        noise_scale_range: tuple[float, float] = (1.0, 1.0),
+        action_rate_w: float = 0.15,
     ) -> None:
         if num_envs < 1:
             raise ValueError(f"num_envs must be >= 1, got {num_envs}")
@@ -449,6 +509,13 @@ class VecDuckEnv:
         act_range = _validate_delay_range(action_delay_range, "action_delay_range")
         if obs_noise is not None and not isinstance(obs_noise, ObsNoise):
             raise TypeError(f"obs_noise must be ObsNoise or None, got {type(obs_noise).__name__}")
+        push_dur_r = _validate_real_range(
+            push_dur_range, "push_dur_range", lo_min=0.0, strict_lo=True
+        )
+        noise_scale_r = _validate_real_range(
+            noise_scale_range, "noise_scale_range", lo_min=0.0, strict_lo=False
+        )
+        action_rate_w = require_real(action_rate_w, "action_rate_w", lo=0.0)
 
         self.num_envs = int(num_envs)
         self.max_episode_steps = int(max_episode_steps)
@@ -478,6 +545,9 @@ class VecDuckEnv:
             imu_range,
             act_range,
             obs_noise,
+            push_dur_r,
+            noise_scale_r,
+            action_rate_w,
         )
 
         if not self._use_mp:

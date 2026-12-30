@@ -227,6 +227,12 @@ class ObsNoise:
         return replace(obs, **updates) if updates else obs
 
 
+STRESS_NOISE = ObsNoise(
+    gravity=0.05, gyro=0.10, qpos=0.03, qvel=0.10
+)  # est. MuJoCo Playground (Apache-2.0) / nominal sensor-noise scale; bench-unverified
+CAD_HEAD_KG = 0.0766  # est. head mass_kg from make cad (76.55 g), point payload
+
+
 class Sim2Real:
     """Per-rollout I/O channel: noisy, IMU-lagged observations and lagged actuator commands."""
 
