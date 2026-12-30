@@ -3,170 +3,938 @@
 <head>
 <meta charset="utf-8">
 <meta name="viewport" content="width=device-width, initial-scale=1">
-<title>Duck Head Studio</title>
+<title>Duck Head Studio — PBR Viewport</title>
 <style>
-  :root { --bg:#f8fafc; --fg:#0f172a; --card:#fff; --line:#cbd5e1; --acc:#2563eb; --bad:#dc2626; --warn:#fef3c7; }
-  @media (prefers-color-scheme: dark) {
-    :root { --bg:#0b1220; --fg:#e2e8f0; --card:#111a2e; --line:#334155; --acc:#60a5fa; --bad:#f87171; --warn:#422006; }
+  :root {
+    --bg: #0b0f16;
+    --surface: #131a26;
+    --surface-2: #182132;
+    --surface-3: #1f2b40;
+    --border: #263246;
+    --border-hi: #384966;
+    --fg: #e2e8f0;
+    --fg-muted: #94a3b8;
+    --fg-dim: #64748b;
+    --acc: #38bdf8;
+    --acc-strong: #2563eb;
+    --ok: #10b981;
+    --warn: #f59e0b;
+    --bad: #ef4444;
+    --bad-bg: rgba(239, 68, 68, 0.16);
+    --warn-bg: rgba(245, 158, 11, 0.12);
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
   }
   * { box-sizing: border-box; }
-  body { margin:0; padding:16px; background:var(--bg); color:var(--fg); font:14px/1.4 system-ui, sans-serif; }
-  h1 { margin:0 0 8px; font-size:20px; }
-  .banner { background:var(--warn); border:1px solid var(--line); border-left:6px solid var(--bad);
-            padding:8px 12px; margin-bottom:12px; font-weight:600; }
-  .grid { display:grid; grid-template-columns:minmax(0,1fr) minmax(0,1fr); gap:12px; }
-  @media (max-width: 800px) { .grid { grid-template-columns:1fr; } }
-  .card { background:var(--card); border:1px solid var(--line); border-radius:8px; padding:12px; }
-  .card h2 { margin:0 0 8px; font-size:14px; text-transform:uppercase; letter-spacing:.04em; }
-  #frame { width:100%; image-rendering:pixelated; background:#000; border-radius:4px; display:block; }
-  button { font:inherit; padding:6px 12px; margin:2px; border:1px solid var(--line); border-radius:6px;
-           background:var(--card); color:var(--fg); cursor:pointer; }
-  button.on { background:var(--acc); color:#fff; border-color:var(--acc); }
-  button.stop { background:var(--bad); color:#fff; border-color:var(--bad); font-weight:700; }
-  .row { display:flex; align-items:center; gap:8px; margin:4px 0; }
-  .row label { width:96px; flex:none; }
-  .row input[type=range] { flex:1; min-width:0; }
-  .row output { width:56px; text-align:right; font-variant-numeric:tabular-nums; }
-  input[type=number] { width:80px; padding:4px; background:var(--bg); color:var(--fg); border:1px solid var(--line); border-radius:4px; }
-  table { border-collapse:collapse; width:100%; font-variant-numeric:tabular-nums; }
-  td { padding:1px 4px; border-bottom:1px solid var(--line); }
-  td:last-child { text-align:right; }
-  #status { min-height:1.4em; }
-  .err { color:var(--bad); }
-  .latched { color:var(--bad); font-weight:700; }
+  html, body { height: 100%; }
+  body {
+    margin: 0;
+    background: var(--bg);
+    color: var(--fg);
+    font: 13px/1.4 -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, system-ui, sans-serif;
+    display: flex;
+    flex-direction: column;
+  }
+  button, input { font: inherit; color: inherit; }
+  button {
+    padding: 5px 10px;
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    background: var(--surface-2);
+    color: var(--fg);
+    cursor: pointer;
+    transition: background-color 0.12s ease, border-color 0.12s ease, color 0.12s ease;
+    white-space: nowrap;
+  }
+  button:hover:not(:disabled) { background: var(--surface-3); border-color: var(--border-hi); }
+  button:active:not(:disabled) { transform: translateY(0.5px); }
+  button:disabled { opacity: 0.45; cursor: not-allowed; }
+  button.on {
+    background: var(--acc-strong);
+    border-color: var(--acc);
+    color: #fff;
+    font-weight: 600;
+  }
+  button.on-teal {
+    background: rgba(16, 185, 129, 0.2);
+    border-color: var(--ok);
+    color: #6ee7b7;
+    font-weight: 600;
+  }
+  button.stop {
+    background: #b91c1c;
+    border-color: var(--bad);
+    color: #fff;
+    font-weight: 700;
+  }
+  button.stop:hover:not(:disabled) { background: #dc2626; }
+  button.warn-btn {
+    background: rgba(245, 158, 11, 0.2);
+    border-color: var(--warn);
+    color: #fde68a;
+    font-weight: 600;
+  }
+
+  /* Top Workbench Header */
+  .topbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 10px 16px;
+    background: var(--surface);
+    border-bottom: 1px solid var(--border);
+  }
+  .brand { display: flex; align-items: center; gap: 10px; }
+  .brand-dot {
+    width: 9px; height: 9px; border-radius: 50%;
+    background: var(--acc);
+    box-shadow: 0 0 8px rgba(56, 189, 248, 0.7);
+    flex: none;
+  }
+  h1 {
+    margin: 0;
+    font-size: 15px;
+    font-weight: 600;
+    letter-spacing: 0.01em;
+  }
+  .top-actions { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+  .banner {
+    background: var(--warn-bg);
+    border-bottom: 1px solid var(--border);
+    border-left: 4px solid var(--bad);
+    color: #fde68a;
+    padding: 7px 16px;
+    font-size: 12px;
+    font-weight: 600;
+    letter-spacing: 0.01em;
+  }
+
+  /* Two-column Isaac / Omniverse Layout */
+  .workbench {
+    flex: 1;
+    display: grid;
+    grid-template-columns: minmax(0, 1fr) 380px;
+    gap: 12px;
+    padding: 12px 16px 16px;
+    align-items: start;
+    max-width: 1720px;
+    width: 100%;
+    margin: 0 auto;
+  }
+  @media (max-width: 1024px) {
+    .workbench { grid-template-columns: 1fr; }
+  }
+
+  /* Left Main Stage */
+  .stage-card {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    overflow: hidden;
+  }
+  .vp-toolbar {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px 12px;
+    padding: 8px 12px;
+    background: var(--surface-2);
+    border-bottom: 1px solid var(--border);
+  }
+  .tool-group {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: center;
+    gap: 4px;
+  }
+  .tool-label {
+    font-size: 10px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.07em;
+    color: var(--fg-dim);
+    margin-right: 4px;
+  }
+  .tool-group button { padding: 4px 8px; font-size: 12px; }
+
+  .vp-stage {
+    position: relative;
+    width: 100%;
+    aspect-ratio: 16 / 9;
+    background: #06090f;
+    overflow: hidden;
+    cursor: grab;
+    user-select: none;
+    touch-action: none;
+  }
+  .vp-stage.dragging { cursor: grabbing; }
+  #viewport {
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    display: block;
+    pointer-events: none;
+  }
+
+  /* Subtle Viewport HUD Pills */
+  .hud {
+    position: absolute;
+    inset: 0;
+    padding: 10px;
+    display: flex;
+    flex-direction: column;
+    justify-content: space-between;
+    pointer-events: none;
+  }
+  .hud-row {
+    display: flex;
+    flex-wrap: wrap;
+    align-items: flex-start;
+    justify-content: space-between;
+    gap: 6px;
+  }
+  .hud-cluster { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+  .pill {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    padding: 3px 8px;
+    border-radius: 999px;
+    background: rgba(11, 15, 22, 0.78);
+    border: 1px solid rgba(56, 73, 102, 0.65);
+    color: var(--fg);
+    font: 11px/1.3 var(--mono);
+    font-variant-numeric: tabular-nums;
+    backdrop-filter: blur(4px);
+  }
+  .pill.accent { border-color: rgba(56, 189, 248, 0.6); color: #bae6fd; }
+  .pill.warn { background: rgba(120, 53, 15, 0.82); border-color: var(--warn); color: #fef3c7; }
+  .pill.danger {
+    background: rgba(153, 27, 27, 0.9);
+    border-color: var(--bad);
+    color: #fee2e2;
+    font-weight: 700;
+  }
+  .pill[hidden] { display: none; }
+  .status-bar {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 7px 12px;
+    background: var(--surface-2);
+    border-top: 1px solid var(--border);
+    min-height: 31px;
+    font-size: 12px;
+  }
+  #status { color: var(--fg-muted); }
+  #status.err { color: #fca5a5; font-weight: 600; }
+  .vp-hint { color: var(--fg-dim); font-size: 11px; white-space: nowrap; }
+
+  /* Right Inspector Dock */
+  .inspector { display: flex; flex-direction: column; gap: 10px; }
+  .panel {
+    background: var(--surface);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    padding: 10px 12px;
+  }
+  .panel-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    margin: 0 0 8px;
+  }
+  .panel h2 {
+    margin: 0;
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.08em;
+    color: var(--fg-muted);
+  }
+  .subhead {
+    margin: 10px 0 6px;
+    padding-top: 8px;
+    border-top: 1px solid var(--border);
+    font-size: 11px;
+    font-weight: 700;
+    text-transform: uppercase;
+    letter-spacing: 0.07em;
+    color: var(--fg-dim);
+  }
+  .btn-grid-4 { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 5px; }
+  .btn-wrap { display: flex; flex-wrap: wrap; gap: 5px; }
+  .btn-wrap button { flex: 1 1 auto; }
+  .policy-row { display: flex; align-items: center; gap: 6px; margin-bottom: 6px; }
+  .policy-row .seg { display: flex; gap: 4px; flex: 1; }
+  .policy-row .seg button { flex: 1; }
+  .hint { font-size: 11px; color: var(--fg-dim); margin-top: 5px; }
+  .hint.warn { color: #fbbf24; }
+  .hint.ok { color: #6ee7b7; }
+
+  /* Sliders & Gaze Inputs */
+  .slider-row {
+    display: grid;
+    grid-template-columns: 82px minmax(0, 1fr) 48px;
+    align-items: center;
+    gap: 8px;
+    margin: 5px 0;
+  }
+  .slider-row label { font: 12px/1.2 var(--mono); color: var(--fg-muted); }
+  .slider-row input[type=range] { width: 100%; accent-color: var(--acc); cursor: pointer; }
+  .slider-row output {
+    text-align: right;
+    font: 12px/1.2 var(--mono);
+    font-variant-numeric: tabular-nums;
+    color: var(--fg);
+  }
+  .gaze-row {
+    display: grid;
+    grid-template-columns: repeat(3, minmax(0, 1fr)) auto;
+    gap: 6px;
+    align-items: end;
+  }
+  .field { display: flex; flex-direction: column; gap: 3px; }
+  .field span { font: 10px/1 var(--mono); color: var(--fg-dim); text-transform: uppercase; }
+  .field input[type=number] {
+    width: 100%;
+    padding: 5px 6px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 5px;
+    font: 12px/1.2 var(--mono);
+    font-variant-numeric: tabular-nums;
+  }
+  .field input[type=number]:focus { outline: 1px solid var(--acc); border-color: var(--acc); }
+
+  /* Head Camera PiP */
+  .pip-box {
+    background: #06090f;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    overflow: hidden;
+    aspect-ratio: 16 / 9;
+  }
+  #frame {
+    width: 100%;
+    height: 100%;
+    object-fit: contain;
+    display: block;
+    image-rendering: auto;
+  }
+  #src { font: 11px/1 var(--mono); color: var(--fg-dim); }
+
+  /* Telemetry & Stall Bars */
+  .stall-group { display: flex; flex-direction: column; gap: 7px; margin-bottom: 10px; }
+  .stall-meta {
+    display: flex;
+    justify-content: space-between;
+    font: 11px/1.2 var(--mono);
+    font-variant-numeric: tabular-nums;
+    margin-bottom: 3px;
+  }
+  .stall-meta .lim { color: var(--fg-dim); }
+  .bar-track {
+    position: relative;
+    height: 7px;
+    background: var(--bg);
+    border: 1px solid var(--border);
+    border-radius: 999px;
+    overflow: hidden;
+  }
+  .bar-fill {
+    height: 100%;
+    width: 0%;
+    background: var(--acc);
+    transition: width 0.14s ease, background-color 0.14s ease;
+  }
+  .bar-fill.warn { background: var(--warn); }
+  .bar-fill.bad { background: var(--bad); }
+  .bar-tick {
+    position: absolute;
+    top: 0; bottom: 0;
+    width: 1.5px;
+    background: rgba(226, 232, 240, 0.55);
+    pointer-events: none;
+  }
+  table {
+    width: 100%;
+    border-collapse: collapse;
+    font: 12px/1.35 var(--mono);
+    font-variant-numeric: tabular-nums;
+  }
+  td {
+    padding: 3px 2px;
+    border-bottom: 1px solid rgba(38, 50, 70, 0.65);
+    color: var(--fg-muted);
+  }
+  tr:last-child td { border-bottom: none; }
+  td:last-child { text-align: right; color: var(--fg); }
+  .latched { color: #fca5a5 !important; font-weight: 700; }
 </style>
 </head>
 <body>
-<h1>Duck Head Studio</h1>
-<div class="banner" role="alert">Software stop only — hardware E-stop cuts the 2S servo rail.</div>
-<div class="grid">
-  <div class="card">
-    <h2>Camera <span id="src"></span></h2>
-    <img id="frame" alt="live head camera or diagram">
-    <div id="status"></div>
-  </div>
-  <div class="card">
-    <h2>Telemetry</h2>
-    <table id="telemetry"></table>
-  </div>
-  <div class="card">
-    <h2>Mode &amp; expression</h2>
-    <div id="modes"></div>
-    <div id="expressions"></div>
-    <div style="margin-top:8px">
-      <button id="pause">Pause</button>
-      <button id="estop" class="stop">E-STOP</button>
-      <button id="reset" hidden>Reset E-stop</button>
+  <header class="topbar">
+    <div class="brand">
+      <span class="brand-dot" aria-hidden="true"></span>
+      <h1>Duck Head Studio — PBR Viewport</h1>
     </div>
-  </div>
-  <div class="card">
-    <h2>Manual head targets (rad)</h2>
-    <div id="sliders"></div>
-    <h2 style="margin-top:12px">Gaze target (m, world)</h2>
-    <div class="row">
-      <label>x <input id="gx" type="number" step="0.05" min="-3" max="3" value="0.5"></label>
-      <label>y <input id="gy" type="number" step="0.05" min="-3" max="3" value="0"></label>
-      <label>z <input id="gz" type="number" step="0.05" min="-3" max="3" value="0.25"></label>
-      <button id="gaze">Set</button>
+    <div class="top-actions">
+      <button id="pause" type="button">Pause</button>
+      <button id="reset-sim" type="button">Reset</button>
+      <button id="estop" class="stop" type="button">E-STOP</button>
+      <button id="reset" class="warn-btn" type="button" hidden>Reset E-stop</button>
     </div>
-  </div>
-</div>
+  </header>
+
+  <div class="banner" role="alert">Software stop only — hardware E-stop cuts the 2S servo rail.</div>
+
+  <main class="workbench">
+    <!-- Left Main Stage -->
+    <section class="stage-card" aria-label="PBR Viewport Stage">
+      <div class="vp-toolbar">
+        <div class="tool-group" id="presets">
+          <span class="tool-label">Cam</span>
+        </div>
+        <div class="tool-group" id="lighting">
+          <span class="tool-label">Light</span>
+        </div>
+        <div class="tool-group" id="overlays">
+          <span class="tool-label">Pass</span>
+        </div>
+      </div>
+
+      <div class="vp-stage" id="vp-stage">
+        <img id="viewport" alt="Interactive 3D PBR viewport" draggable="false">
+        <div class="hud">
+          <div class="hud-row">
+            <div class="hud-cluster">
+              <span class="pill accent" id="hud-mode">MODE: --</span>
+              <span class="pill" id="hud-light">LIGHT: --</span>
+              <span class="pill" id="hud-time">t = 0.00 s</span>
+              <span class="pill warn" id="hud-paused" hidden>PAUSED</span>
+              <span class="pill danger" id="hud-estop" hidden>E-STOP</span>
+            </div>
+            <div class="hud-cluster">
+              <span class="pill danger" id="hud-fell" hidden>FELL</span>
+            </div>
+          </div>
+          <div class="hud-row">
+            <span class="pill" id="hud-src">Viewport</span>
+            <span class="pill" id="hud-cam">az 135.0° · el -18.0° · d 0.85 m</span>
+          </div>
+        </div>
+      </div>
+
+      <div class="status-bar">
+        <div id="status" aria-live="polite">Ready</div>
+        <div class="vp-hint">Drag to orbit · Scroll to zoom</div>
+      </div>
+    </section>
+
+    <!-- Right Inspector Dock -->
+    <aside class="inspector" aria-label="Inspector Dock">
+      <section class="panel">
+        <div class="panel-head">
+          <h2>Control Mode</h2>
+          <span id="policy-badge" class="hint"></span>
+        </div>
+        <div class="btn-grid-4" id="modes"></div>
+        <div id="policy-hint" class="hint"></div>
+
+        <div class="subhead">Policy &amp; Disturbance</div>
+        <div class="policy-row">
+          <div class="seg" id="walk-seg">
+            <button id="stand-btn" type="button">Stand</button>
+            <button id="walk-btn" type="button">Walk</button>
+          </div>
+        </div>
+        <div class="btn-grid-4" id="pushes"></div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head">
+          <h2>Expressions</h2>
+        </div>
+        <div class="btn-wrap" id="expressions"></div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head">
+          <h2>Manual Head Targets (rad)</h2>
+        </div>
+        <div id="sliders"></div>
+
+        <div class="subhead">Gaze Target (m, world)</div>
+        <div class="gaze-row">
+          <label class="field"><span>X</span><input id="gx" type="number" step="0.05" min="-3" max="3" value="0.5"></label>
+          <label class="field"><span>Y</span><input id="gy" type="number" step="0.05" min="-3" max="3" value="0"></label>
+          <label class="field"><span>Z</span><input id="gz" type="number" step="0.05" min="-3" max="3" value="0.25"></label>
+          <button id="gaze" type="button">Set</button>
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head">
+          <h2>Head Camera PiP</h2>
+          <span id="src"></span>
+        </div>
+        <div class="pip-box">
+          <img id="frame" alt="live head camera or diagram">
+        </div>
+      </section>
+
+      <section class="panel">
+        <div class="panel-head">
+          <h2>Telemetry</h2>
+        </div>
+        <div class="stall-group">
+          <div>
+            <div class="stall-meta">
+              <span>Peak Torque: <strong id="peak-val">0.0%</strong></span>
+              <span class="lim">limit 50%</span>
+            </div>
+            <div class="bar-track">
+              <div class="bar-fill" id="peak-bar"></div>
+              <div class="bar-tick" style="left: 50%;" title="50% stall limit"></div>
+            </div>
+          </div>
+          <div>
+            <div class="stall-meta">
+              <span>RMS Torque: <strong id="rms-val">0.0%</strong></span>
+              <span class="lim">limit 30%</span>
+            </div>
+            <div class="bar-track">
+              <div class="bar-fill" id="rms-bar"></div>
+              <div class="bar-tick" style="left: 30%;" title="30% stall limit"></div>
+            </div>
+          </div>
+        </div>
+        <table id="telemetry"></table>
+      </section>
+    </aside>
+  </main>
+
 <script>
 "use strict";
-const MODES = ["expression", "manual", "gaze"];
+const MODES = ["expression", "manual", "gaze", "policy"];
 const EXPRESSIONS = ["idle", "curious", "happy", "alert", "listening"];
 const HEAD = ["neck_pitch", "head_pitch", "head_yaw", "head_roll"];
+const PRESETS = [
+  ["hero", "Hero"],
+  ["side", "Side"],
+  ["front", "Front"],
+  ["top", "Top"],
+  ["head_cam", "Head Cam"],
+];
+const LIGHTINGS = [
+  ["omniverse", "omniverse"],
+  ["dark_lab", "dark_lab"],
+  ["daylight", "daylight"],
+];
+const OVERLAYS = [
+  ["shadows", "Shadows"],
+  ["reflections", "Reflections"],
+  ["contacts", "Contacts"],
+];
+const PUSHES = [
+  ["+x", "+X"],
+  ["-x", "-X"],
+  ["+y", "+Y"],
+  ["-y", "-Y"],
+];
+
 const $ = (id) => document.getElementById(id);
+const clamp = (v, lo, hi) => Math.max(lo, Math.min(hi, v));
+const wrapAz = (deg) => (((deg + 180) % 360) + 360) % 360 - 180;
+
 let state = null;
-let useSvg = false;
+let view = null;
+let useFrameSvg = false;
+let useViewportSvg = true;
 let frameBusy = false;
+let viewportBusy = false;
+let pollBusy = false;
+let statusMode = "ok"; // "ok" | "cmd_err" | "conn_err"
 
-async function send(cmd) {
-  try {
-    const r = await fetch("/api/command", {
-      method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(cmd)});
-    const body = await r.json();
-    if (!r.ok) throw new Error(body.error || r.statusText);
-    $("status").textContent = ""; $("status").className = "";
-    render(body);
-  } catch (e) {
-    $("status").textContent = "Command rejected: " + e.message; $("status").className = "err";
-  }
+let camState = { azimuth: 135, elevation: -18, distance: 0.85 };
+let drag = null;
+let lastCamSend = 0;
+let lastCamCmdAt = 0;
+let camTimer = null;
+
+function setStatus(msg, kind) {
+  statusMode = kind;
+  const el = $("status");
+  el.textContent = msg;
+  el.className = kind === "ok" ? "" : "err";
 }
 
-function button(parent, label, onClick) {
+function makeButton(parent, label, dataKey, dataVal, onClick) {
   const b = document.createElement("button");
-  b.textContent = label; b.dataset.name = label; b.onclick = onClick;
-  parent.appendChild(b); return b;
+  b.type = "button";
+  b.textContent = label;
+  if (dataKey) b.dataset[dataKey] = dataVal;
+  b.onclick = onClick;
+  parent.appendChild(b);
+  return b;
 }
-MODES.forEach((m) => button($("modes"), m, () => send({mode: m})));
-EXPRESSIONS.forEach((x) => button($("expressions"), x, () => send({mode: "expression", expression: x})));
 
-let sliderTimer = null;
+// Build toolbar & inspector controls
+PRESETS.forEach(([id, label]) =>
+  makeButton($("presets"), label, "preset", id, () => {
+    clearTimeout(camTimer);
+    camTimer = null;
+    send({ camera_preset: id }, true);
+  })
+);
+LIGHTINGS.forEach(([id, label]) =>
+  makeButton($("lighting"), label, "lighting", id, () => send({ lighting: id }, true))
+);
+OVERLAYS.forEach(([id, label]) =>
+  makeButton($("overlays"), label, "overlay", id, () => {
+    const cur = !!(view && view.overlays && view.overlays[id]);
+    send({ overlays: { [id]: !cur } }, true);
+  })
+);
+MODES.forEach((m) =>
+  makeButton($("modes"), m, "name", m, () => send({ mode: m }, true))
+);
+EXPRESSIONS.forEach((x) =>
+  makeButton($("expressions"), x, "name", x, () => send({ mode: "expression", expression: x }))
+);
+PUSHES.forEach(([dir, label]) =>
+  makeButton($("pushes"), "Push " + label, "push", dir, () => send({ push: dir }))
+);
+
 HEAD.forEach((j) => {
-  const row = document.createElement("div"); row.className = "row";
-  row.innerHTML = `<label>${j}</label><input type="range" min="-1" max="1" step="0.01" value="0" data-j="${j}"><output>0.00</output>`;
-  const input = row.querySelector("input"), out = row.querySelector("output");
+  const row = document.createElement("div");
+  row.className = "slider-row";
+  row.innerHTML =
+    `<label>${j}</label>` +
+    `<input type="range" min="-1" max="1" step="0.01" value="0" data-j="${j}">` +
+    `<output>0.00</output>`;
+  const input = row.querySelector("input");
+  const out = row.querySelector("output");
+  let timer = null;
   input.oninput = () => {
     out.textContent = (+input.value).toFixed(2);
-    clearTimeout(sliderTimer);  // server clamps to joint limits; qpos in telemetry shows the result
-    sliderTimer = setTimeout(() => send({mode: "manual", head_targets: {[j]: +input.value}}), 80);
+    clearTimeout(timer);
+    timer = setTimeout(() => send({ mode: "manual", head_targets: { [j]: +input.value } }), 80);
   };
   $("sliders").appendChild(row);
 });
 
-$("gaze").onclick = () => send({mode: "gaze", gaze_target: [+$("gx").value, +$("gy").value, +$("gz").value]});
-$("pause").onclick = () => send({paused: !(state && state.paused)});
-$("estop").onclick = () => send({estop: true});
-$("reset").onclick = () => send({reset_estop: true});
+$("gaze").onclick = () =>
+  send({ mode: "gaze", gaze_target: [+$("gx").value, +$("gy").value, +$("gz").value] });
+$("pause").onclick = () => send({ paused: !(state && state.paused) });
+$("reset-sim").onclick = () => send({ reset: true }, true);
+$("estop").onclick = () => send({ estop: true });
+$("reset").onclick = () => send({ reset_estop: true });
+$("stand-btn").onclick = () => send({ walk: false }, true);
+$("walk-btn").onclick = () => send({ walk: true }, true);
 
-function render(s) {
+async function send(cmd, refreshView = false) {
+  try {
+    const r = await fetch("/api/command", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify(cmd),
+    });
+    const body = await r.json();
+    if (!r.ok) throw new Error(body.error || r.statusText);
+    setStatus("Ready", "ok");
+    if (body && typeof body.t === "number") renderState(body);
+    if (refreshView) await fetchView();
+    if (
+      "camera" in cmd ||
+      "camera_preset" in cmd ||
+      "lighting" in cmd ||
+      "overlays" in cmd ||
+      "reset" in cmd ||
+      "mode" in cmd
+    ) {
+      refreshViewport();
+    }
+  } catch (e) {
+    setStatus("Command rejected: " + e.message, "cmd_err");
+  }
+}
+
+// Viewport pointer orbit & wheel zoom
+function updateCamHud() {
+  $("hud-cam").textContent =
+    `az ${camState.azimuth.toFixed(1)}° · el ${camState.elevation.toFixed(1)}° · d ${camState.distance.toFixed(2)} m`;
+}
+
+function sendCameraNow() {
+  clearTimeout(camTimer);
+  camTimer = null;
+  lastCamSend = Date.now();
+  lastCamCmdAt = lastCamSend;
+  send({
+    camera: {
+      azimuth: +camState.azimuth.toFixed(2),
+      elevation: +camState.elevation.toFixed(2),
+      distance: +camState.distance.toFixed(3),
+    },
+  });
+}
+
+function scheduleCameraSend() {
+  const elapsed = Date.now() - lastCamSend;
+  if (elapsed >= 80) {
+    sendCameraNow();
+  } else if (!camTimer) {
+    camTimer = setTimeout(sendCameraNow, 80 - elapsed);
+  }
+}
+
+const vpStage = $("vp-stage");
+vpStage.addEventListener("pointerdown", (e) => {
+  if (e.pointerType === "mouse" && e.button !== 0) return;
+  e.preventDefault();
+  vpStage.setPointerCapture(e.pointerId);
+  vpStage.classList.add("dragging");
+  drag = {
+    id: e.pointerId,
+    startX: e.clientX,
+    startY: e.clientY,
+    startAz: camState.azimuth,
+    startEl: camState.elevation,
+    moved: false,
+  };
+});
+
+vpStage.addEventListener("pointermove", (e) => {
+  if (!drag || e.pointerId !== drag.id) return;
+  const dx = e.clientX - drag.startX;
+  const dy = e.clientY - drag.startY;
+  if (Math.abs(dx) > 1 || Math.abs(dy) > 1) drag.moved = true;
+  camState.azimuth = wrapAz(drag.startAz - dx * 0.45);
+  camState.elevation = clamp(drag.startEl - dy * 0.35, -89, -1);
+  updateCamHud();
+  if (drag.moved) scheduleCameraSend();
+});
+
+function endDrag(e) {
+  if (!drag || e.pointerId !== drag.id) return;
+  if (vpStage.hasPointerCapture(e.pointerId)) vpStage.releasePointerCapture(e.pointerId);
+  vpStage.classList.remove("dragging");
+  const moved = drag.moved;
+  drag = null;
+  if (moved) sendCameraNow();
+}
+vpStage.addEventListener("pointerup", endDrag);
+vpStage.addEventListener("pointercancel", endDrag);
+
+vpStage.addEventListener(
+  "wheel",
+  (e) => {
+    e.preventDefault();
+    const factor = Math.exp(e.deltaY * 0.0012);
+    camState.distance = clamp(camState.distance * factor, 0.2, 3.0);
+    updateCamHud();
+    scheduleCameraSend();
+  },
+  { passive: false }
+);
+
+function setBar(el, valEl, pct, limit) {
+  const safePct = Number.isFinite(pct) ? Math.max(0, pct) : 0;
+  valEl.textContent = safePct.toFixed(1) + "%";
+  el.style.width = Math.min(100, safePct).toFixed(1) + "%";
+  el.className =
+    "bar-fill" + (safePct > limit ? " bad" : safePct >= limit * 0.75 ? " warn" : "");
+}
+
+function renderState(s) {
   state = s;
-  document.querySelectorAll("#modes button").forEach((b) => b.classList.toggle("on", b.dataset.name === s.mode));
-  document.querySelectorAll("#expressions button").forEach((b) => b.classList.toggle("on", b.dataset.name === s.expression));
+  document.querySelectorAll("#modes button").forEach((b) => {
+    b.classList.toggle("on", b.dataset.name === s.mode);
+  });
+  document.querySelectorAll("#expressions button").forEach((b) => {
+    b.classList.toggle("on", b.dataset.name === s.expression);
+  });
   $("pause").textContent = s.paused ? "Resume" : "Pause";
   $("estop").hidden = s.estop_latched;
   $("reset").hidden = !s.estop_latched;
-  useSvg = !s.camera_available;
-  $("src").textContent = s.camera_available ? "(head_cam)" : "(diagram: no GL camera)";
+
+  $("hud-mode").textContent = "MODE: " + s.mode.toUpperCase();
+  $("hud-time").textContent = "t = " + s.t.toFixed(2) + " s";
+  $("hud-paused").hidden = !s.paused;
+  $("hud-estop").hidden = !s.estop_latched;
+
+  useFrameSvg = !s.camera_available;
+  $("src").textContent = s.camera_available ? "head_cam" : "diagram fallback";
+
+  setBar($("peak-bar"), $("peak-val"), s.peak_pct, 50);
+  setBar($("rms-bar"), $("rms-val"), s.rms_pct, 30);
+
   const deg = (r) => (r * 180 / Math.PI).toFixed(1) + "°";
   const rows = [
-    ["t", s.t.toFixed(2) + " s"], ["E-stop", s.estop_latched ? "LATCHED" : "clear"],
+    ["E-stop", s.estop_latched ? "LATCHED" : "clear"],
     ["root z", s.root_z.toFixed(3) + " m"],
-    ["peak torque", s.peak_pct.toFixed(1) + " % stall (limit 50)"],
-    ["rms torque", s.rms_pct.toFixed(1) + " % stall (limit 30)"],
     ["target xyz", s.target_xyz.map((v) => v.toFixed(2)).join(", ")],
     ["bearing az / el", deg(s.bearing.az) + " / " + deg(s.bearing.el)],
     ["audio az", deg(s.bearing.audio_az)],
-    ...Object.entries(s.qpos).filter(([j]) => HEAD.includes(j) || j.endsWith("antenna"))
+    ...Object.entries(s.qpos)
+      .filter(([j]) => HEAD.includes(j) || j.endsWith("antenna"))
       .map(([j, q]) => [j, q.toFixed(3) + " rad"]),
   ];
-  $("telemetry").innerHTML = rows.map(([k, v]) =>
-    `<tr><td>${k}</td><td class="${v === "LATCHED" ? "latched" : ""}">${v}</td></tr>`).join("");
+  $("telemetry").innerHTML = rows
+    .map(
+      ([k, v]) =>
+        `<tr><td>${k}</td><td class="${v === "LATCHED" ? "latched" : ""}">${v}</td></tr>`
+    )
+    .join("");
 }
 
-function refreshFrame() {  // preload then swap, so the image never flickers or shows broken
-  if (frameBusy) return;
-  frameBusy = true;
+function renderView(v) {
+  view = v;
+  const policyLoaded = !!(v && v.policy_loaded);
+  const policyBtn = document.querySelector('#modes button[data-name="policy"]');
+  if (policyBtn) {
+    policyBtn.disabled = !policyLoaded;
+    policyBtn.title = policyLoaded ? "Switch to locomotion policy" : "No policy checkpoint loaded";
+  }
+  const hint = $("policy-hint");
+  if (!v) {
+    hint.textContent = "Viewport view API offline — policy status unavailable.";
+    hint.className = "hint";
+    $("policy-badge").textContent = "";
+  } else if (!policyLoaded) {
+    hint.textContent = "Policy mode disabled: no checkpoint loaded.";
+    hint.className = "hint warn";
+    $("policy-badge").textContent = "No policy";
+  } else {
+    hint.textContent = "Policy checkpoint loaded.";
+    hint.className = "hint ok";
+    $("policy-badge").textContent = "Policy ready";
+  }
+
+  const walking = !!(v && v.walk);
+  $("walk-btn").classList.toggle("on-teal", walking);
+  $("stand-btn").classList.toggle("on", !!v && !walking);
+
+  document.querySelectorAll("#presets button").forEach((b) => {
+    b.classList.toggle("on", !!(v && b.dataset.preset === v.camera_preset));
+  });
+  document.querySelectorAll("#lighting button").forEach((b) => {
+    b.classList.toggle("on", !!(v && b.dataset.lighting === v.lighting));
+  });
+  document.querySelectorAll("#overlays button").forEach((b) => {
+    const active = !!(v && v.overlays && v.overlays[b.dataset.overlay]);
+    b.classList.toggle("on-teal", active);
+  });
+
+  $("hud-light").textContent = "LIGHT: " + (v && v.lighting ? v.lighting.toUpperCase() : "FALLBACK");
+  $("hud-fell").hidden = !(v && v.fell);
+
+  const vpAvail = !!(v && v.viewport_available);
+  useViewportSvg = !vpAvail;
+  $("hud-src").textContent = vpAvail ? "PBR 640×360" : "2D Diagram Fallback";
+
+  if (v && v.camera && !drag && Date.now() - lastCamCmdAt > 250) {
+    camState = {
+      azimuth: Number.isFinite(v.camera.azimuth) ? v.camera.azimuth : camState.azimuth,
+      elevation: Number.isFinite(v.camera.elevation) ? v.camera.elevation : camState.elevation,
+      distance: Number.isFinite(v.camera.distance) ? v.camera.distance : camState.distance,
+    };
+    updateCamHud();
+  }
+}
+
+function refreshImage(imgEl, busyGetter, busySetter, useSvg, pngPath, onPngFail) {
+  if (busyGetter()) return;
+  busySetter(true);
   const probe = new Image();
-  const done = () => { frameBusy = false; };
-  probe.onload = () => { $("frame").src = probe.src; done(); };
-  probe.onerror = () => {
-    if (!useSvg) useSvg = true; // PNG failed (503/no frame yet): fall back to the SVG diagram
+  const done = () => busySetter(false);
+  probe.onload = () => {
+    imgEl.src = probe.src;
     done();
   };
-  probe.src = (useSvg ? "/api/frame.svg" : "/api/frame.png") + "?t=" + Date.now();
+  probe.onerror = () => {
+    if (!useSvg) {
+      onPngFail();
+      if (!imgEl.getAttribute("src")) {
+        const svgProbe = new Image();
+        svgProbe.onload = () => { imgEl.src = svgProbe.src; done(); };
+        svgProbe.onerror = done;
+        svgProbe.src = "/api/frame.svg?t=" + Date.now();
+        return;
+      }
+    }
+    done();
+  };
+  probe.src = (useSvg ? "/api/frame.svg" : pngPath) + "?t=" + Date.now();
+}
+
+function refreshViewport() {
+  refreshImage(
+    $("viewport"),
+    () => viewportBusy,
+    (b) => { viewportBusy = b; },
+    useViewportSvg,
+    "/api/viewport.png",
+    () => { useViewportSvg = true; }
+  );
+}
+
+function refreshFrame() {
+  refreshImage(
+    $("frame"),
+    () => frameBusy,
+    (b) => { frameBusy = b; },
+    useFrameSvg,
+    "/api/frame.png",
+    () => { useFrameSvg = true; }
+  );
+}
+
+async function fetchState() {
+  const r = await fetch("/api/state", { cache: "no-store" });
+  if (!r.ok) throw new Error(r.statusText);
+  renderState(await r.json());
+  if (statusMode === "conn_err") setStatus("Ready", "ok");
+}
+
+async function fetchView() {
+  try {
+    const r = await fetch("/api/view", { cache: "no-store" });
+    if (!r.ok) {
+      renderView(null);
+      return;
+    }
+    renderView(await r.json());
+  } catch (_) {
+    renderView(null);
+  }
 }
 
 async function poll() {
+  if (pollBusy) return;
+  pollBusy = true;
   try {
-    const r = await fetch("/api/state", {cache: "no-store"});
-    render(await r.json());
+    await Promise.all([
+      fetchState().catch((e) => {
+        setStatus("Connection lost: " + e.message, "conn_err");
+      }),
+      fetchView(),
+    ]);
+    refreshViewport();
     refreshFrame();
-  } catch (e) {
-    $("status").textContent = "Connection lost: " + e.message; $("status").className = "err";
+  } finally {
+    pollBusy = false;
   }
 }
+
+renderView(null);
+updateCamHud();
 poll();
 setInterval(poll, 200);
 </script>
