@@ -17,13 +17,10 @@ import pytest
 
 from scripts.head_act_lab import run_lab
 from scripts.studio import main as studio_main
-from sim.duck import RAMP_S
-from sim.head_ai import EXPRESSIONS, set_target, target_bearing
-from studio.server import MAX_BODY_BYTES, REQUEST_TIMEOUT_S, StudioSim, encode_png, make_server
 from sim.hal import RAMP_S
 from sim.head_ai import EXPRESSIONS, set_target, target_bearing
 from sim.png import encode_png
-from studio.server import MAX_BODY_BYTES, StudioSim, make_server
+from studio.server import MAX_BODY_BYTES, REQUEST_TIMEOUT_S, StudioSim, make_server
 
 PNG_SIG = b"\x89PNG\r\n\x1a\n"
 BANNER = "Software stop only — hardware E-stop cuts the 2S servo rail."

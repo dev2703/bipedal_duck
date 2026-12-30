@@ -1,3 +1,5 @@
+"""Every first-party module must import; a missing sibling fails CI."""
+
 import importlib
 import pkgutil
 
@@ -17,7 +19,6 @@ def _modules() -> list[str]:
         names.append(pkg)
         try:
             path = importlib.import_module(pkg).__path__
-        except AttributeError:  # single-file module such as blender/shells.py has no package
         except AttributeError:  # single-file module such as blender/shells.py
             continue
         names += [m.name for m in pkgutil.walk_packages(path, f"{pkg}.")]

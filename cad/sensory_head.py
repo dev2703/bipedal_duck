@@ -149,7 +149,6 @@ def _add_sensor_bosses(part: bd.Part) -> bd.Part:
     return part
 
 
-
 def build_sensory_head() -> bd.Part:
     """Build the clean-room sculpted sensory head shell in head_assembly world zero-pose mm."""
     w, x0 = HEAD_SHELL_WALL_MM, HEAD_COWL_X0_MM
@@ -190,4 +189,3 @@ def build_sensory_head() -> bd.Part:
 
     # Final boolean cut guaranteeing 0/169 +-30 deg head_cam sightline rays blocked.
     return part - _cam_margin_pyramid()
-
