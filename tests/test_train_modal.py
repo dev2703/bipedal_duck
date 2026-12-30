@@ -8,6 +8,7 @@ import sys
 import types
 from pathlib import Path
 
+import numpy as np
 import pytest
 
 from rl.eval_sim2sim import (
@@ -23,10 +24,15 @@ from rl.train_modal import (
     MODAL_DEADLINE_CAP_S,
     PROFILES,
     STRESS_SELECT_SEED,
+    PPOConfig,
+    _build_actor_critic,
     _check_modal_deadline,
     _eval_snapshot,
     _EvalResult,
+    _make_ppo_config,
+    _ppo_update,
     _resolve_resume_path,
+    _Rollout,
     _RunningMeanStd,
     _Selector,
     _train_logged,
@@ -60,6 +66,13 @@ def test_profiles_and_unknown_profile(monkeypatch) -> None:
     monkeypatch.setitem(sys.modules, "torch", types.ModuleType("torch"))
     with pytest.raises(ValueError, match="profile"):
         train_ppo(profile="nope")
+
+
+def test_polish_profile_values() -> None:
+    p = PROFILES["polish"]
+    assert (p.name, p.critic_lr_scale, p.action_rate_w, p.eval_every) == ("polish", 5.0, 0.20, 10)
+    assert (p.action_delay_range, p.noise_scale_range) == ((0, 0), (0.0, 0.25))
+    assert (p.resume_lr, p.resume_log_std_init) == ((4e-5, 1e-5), -3.3)
 
 
 @pytest.mark.parametrize("ok", [1e-3, DEADLINE_S, MODAL_DEADLINE_CAP_S])
@@ -234,15 +247,16 @@ def test_eval_score_is_lexicographic(suites) -> None:
     assert _score(suites, gated=_gated(0.14, 0.14)) > _score(suites, gated=_gated(0.30, 0.13))
 
 
-def test_stress_suite_runs_only_for_all_gated_with_select_seed(suites) -> None:
+@pytest.mark.parametrize("profile", ["stress", "polish"])
+def test_stress_suite_runs_only_for_all_gated_with_select_seed(suites, profile: str) -> None:
     rms = _RunningMeanStd((1,))
     assert _eval_snapshot([], rms, "bare").stress_score is None
     suites.gated = _with(_gated(), 1, passed=False)
-    res = _eval_snapshot([], rms, "stress")
+    res = _eval_snapshot([], rms, profile)
     assert res.stress_score is None and res.score[1] == 0 and not res.ready
     assert suites.seeds == []
     suites.gated = _gated()
-    assert _eval_snapshot([], rms, "stress").stress_score == (9, 0.0)
+    assert _eval_snapshot([], rms, profile).stress_score == (9, 0.0)
     assert suites.seeds == [STRESS_SELECT_SEED] == [1]
 
 
@@ -256,11 +270,12 @@ def test_stress_suite_runs_only_for_all_gated_with_select_seed(suites) -> None:
         pytest.param(_with(_gated(), 1, peak_pct=48.5), _stress(), False, id="gated_walk_hot"),
     ],
 )
+@pytest.mark.parametrize("profile", ["stress", "polish"])
 def test_stress_ready_needs_all_gated_and_stress_within_early_stop(
-    suites, gated, stress, ready
+    suites, gated, stress, ready, profile: str
 ) -> None:
     suites.gated, suites.stress = gated, stress
-    assert _eval_snapshot([], _RunningMeanStd((1,)), "stress").ready is ready
+    assert _eval_snapshot([], _RunningMeanStd((1,)), profile).ready is ready
 
 
 def test_bare_ready_ignores_stress(suites) -> None:
@@ -336,40 +351,282 @@ def test_train_ppo_smoke_exports_artifacts(tmp_path: Path, profile: str) -> None
     assert "model_state_dict" in ckpt and ckpt["steps"] == 64
 
 
+def _load(path: Path) -> dict:
+    import torch
+
+    return torch.load(path, map_location="cpu", weights_only=True)
+
+
+def _train_base(tmp_path: Path, profile: str) -> Path:
+    """Train a one-update checkpoint without evals; return its `ckpt.pt` path."""
+    pytest.importorskip("torch")
+    pytest.importorskip("onnx")
+    pytest.importorskip("onnxruntime")
+    arts = train_ppo(
+        max_steps=32, num_envs=2, rollout_steps=16, eval_every_updates=0, profile=profile
+    )
+    _write_artifacts(arts, tmp_path / "base")
+    return tmp_path / "base" / "ckpt.pt"
+
+
+def _resume(
+    monkeypatch, tmp_path: Path, ckpt: Path, profile: str, results: list[_EvalResult]
+) -> tuple[dict[str, bytes], list]:
+    """Resume for one update, scoring update 0 and 1 from `results`; return (arts, actor layers)."""
+    seen: list = []
+
+    def fake_eval(layers, *_a) -> _EvalResult:
+        seen.append(layers)
+        return results.pop(0)
+
+    monkeypatch.setattr("rl.train_modal._eval_snapshot", fake_eval)
+    arts = train_ppo(
+        max_steps=32,
+        num_envs=2,
+        rollout_steps=16,
+        eval_every_updates=1,
+        resume_ckpt=ckpt,
+        profile=profile,
+    )
+    assert not results and len(seen) == 2
+    _write_artifacts(arts, tmp_path / "out")
+    return arts, seen
+
+
+def _keys(ckpt: dict, prefix: str) -> list[str]:
+    keys = [k for k in ckpt["model_state_dict"] if k.startswith(prefix)]
+    assert keys
+    return keys
+
+
+def _same(a: dict, b: dict, keys: list[str]) -> list[bool]:
+    import torch
+
+    return [torch.equal(a["model_state_dict"][k], b["model_state_dict"][k]) for k in keys]
+
+
+_U0_WINS = (3, 9, -0.1, 0.12)
+_U1_LOSES = (3, 9, -0.3, 0.12)
+
+
 def test_train_ppo_resume_exports_update0_floor_and_best_stress(
     monkeypatch, tmp_path: Path
 ) -> None:
-    torch = pytest.importorskip("torch")
-    pytest.importorskip("onnx")
-    pytest.importorskip("onnxruntime")
-    kw = {"num_envs": 2, "rollout_steps": 16, "profile": "stress"}
-    _write_artifacts(train_ppo(max_steps=32, eval_every_updates=0, **kw), tmp_path / "base")
+    base_path = _train_base(tmp_path, "stress")
     # Update 0 (resumed weights) wins `best`; update 1 wins `best_stress` (consistent scores).
     results = [
-        _EvalResult((3, 9, -0.1, 0.12), "u0", False, (9, -0.2)),
-        _EvalResult((3, 9, -0.3, 0.12), "u1", False, (9, -0.1)),
+        _EvalResult(_U0_WINS, "u0", False, (9, -0.2)),
+        _EvalResult(_U1_LOSES, "u1", False, (9, -0.1)),
     ]
-    monkeypatch.setattr("rl.train_modal._eval_snapshot", lambda *_a: results.pop(0))
-    arts = train_ppo(
-        max_steps=32, eval_every_updates=1, resume_ckpt=tmp_path / "base" / "ckpt.pt", **kw
-    )
-    _write_artifacts(arts, tmp_path / "out")
+    arts, seen = _resume(monkeypatch, tmp_path, base_path, "stress", results)
     assert set(arts) == ARTIFACT_NAMES | {
+        "last/ckpt.pt",
         "best_stress/policy.onnx",
         "best_stress/policy_weights.json",
     }
     log = json.loads(arts["train_log.json"])
-    assert (log["best_eval_update"], log["best_stress_update"]) == (0, 1) and not results
+    assert (log["best_eval_update"], log["best_stress_update"]) == (0, 1)
     assert log["resumed"] and log["best_stress_parity_err"] < 1e-5
-    old, new = (
-        torch.load(tmp_path / d / "ckpt.pt", map_location="cpu", weights_only=True)
-        for d in ("base", "out")
+    old, new, last = (
+        _load(tmp_path / d) for d in ("base/ckpt.pt", "out/ckpt.pt", "out/last/ckpt.pt")
     )
-    actor = [k for k in old["model_state_dict"] if k.startswith("actor.")]
-    assert actor and all(
-        torch.equal(old["model_state_dict"][k], new["model_state_dict"][k]) for k in actor
-    )
+    actor = _keys(old, "actor.")
+    assert all(_same(old, new, actor))
     assert arts["best_stress/policy_weights.json"] != arts["policy_weights.json"]
+    # `last/ckpt.pt` keeps the update-1 policy while `ckpt.pt` keeps the update-0 export floor.
+    assert last["profile"] == new["profile"] == "stress"
+    assert not all(_same(new, last, actor))
+    u1 = [a for w, b, _act in seen[1] for a in (w, b)]
+    assert len(u1) == len(actor)
+    for k, arr in zip(actor, u1, strict=True):
+        assert np.array_equal(last["model_state_dict"][k].numpy(), arr), k
+
+
+@pytest.mark.parametrize(
+    ("src", "dst", "std", "lr"), [("bare", "stress", -3.0, 1e-4), ("stress", "polish", -3.3, 4e-5)]
+)
+def test_train_ppo_cross_profile_resume_resets_critic_and_optimizer(
+    monkeypatch, tmp_path: Path, capsys, src: str, dst: str, std: float, lr: float
+) -> None:
+    base_path = _train_base(tmp_path, src)
+    results = [_EvalResult(_U0_WINS, "u0", False, None), _EvalResult(_U1_LOSES, "u1", False, None)]
+    arts, _ = _resume(monkeypatch, tmp_path, base_path, dst, results)
+    out = capsys.readouterr().out
+    assert f"Cross-profile resume ({src} -> {dst})" in out
+    assert "optimizer param-group mismatch" not in out
+    assert "last/ckpt.pt" in arts
+    log = json.loads(arts["train_log.json"])
+    prof = PROFILES[dst]
+    assert log["best_eval_update"] == 0 and log["profile"] == dst
+    assert log["log_std_init"] == pytest.approx(prof.resume_log_std_init) == pytest.approx(std)
+    assert log["lr_start"] == prof.resume_lr[0] == lr
+    base, new = _load(base_path), _load(tmp_path / "out" / "ckpt.pt")
+    assert base["profile"] == src and new["profile"] == dst
+    assert all(_same(base, new, _keys(base, "actor.")))
+    assert not any(_same(base, new, _keys(base, "critic.")))  # reset, not carried over
+    np.testing.assert_allclose(new["obs_mean"], base["obs_mean"], rtol=1e-6)
+    np.testing.assert_allclose(new["obs_std"], base["obs_std"], rtol=1e-6)
+    groups = new["optimizer_state_dict"]["param_groups"]
+    assert [g["lr_scale"] for g in groups] == [1.0, prof.critic_lr_scale] == [1.0, 5.0]
+
+
+@pytest.mark.parametrize(("profile", "n_groups"), [("bare", 1), ("stress", 2)])
+def test_train_ppo_same_profile_resume_keeps_critic_and_optimizer(
+    monkeypatch, tmp_path: Path, capsys, profile: str, n_groups: int
+) -> None:
+    base_path = _train_base(tmp_path, profile)
+    stress = (9, -0.2) if profile == "stress" else None
+    results = [
+        _EvalResult(_U0_WINS, "u0", False, stress),
+        _EvalResult(_U1_LOSES, "u1", False, stress),
+    ]
+    _resume(monkeypatch, tmp_path, base_path, profile, results)
+    out = capsys.readouterr().out
+    assert "Cross-profile resume" not in out and "param-group mismatch" not in out
+    base, new = _load(base_path), _load(tmp_path / "out" / "ckpt.pt")
+    assert base["profile"] == new["profile"] == profile
+    assert all(_same(base, new, _keys(base, "actor.") + _keys(base, "critic.")))
+    assert len(new["optimizer_state_dict"]["param_groups"]) == n_groups
+
+
+def test_train_ppo_resume_resets_mismatched_legacy_optimizer(
+    monkeypatch, tmp_path: Path, capsys
+) -> None:
+    stress_path = _train_base(tmp_path / "stress", "stress")
+    torch = pytest.importorskip("torch")
+    bare = _load(_train_base(tmp_path / "bare", "bare"))
+    legacy = _load(stress_path)
+    assert len(legacy["optimizer_state_dict"]["param_groups"]) == 2
+    legacy["optimizer_state_dict"] = bare["optimizer_state_dict"]  # one joint param group
+    assert len(legacy["optimizer_state_dict"]["param_groups"]) == 1
+    torch.save(legacy, tmp_path / "legacy.pt")
+    results = [_EvalResult(_U0_WINS, "u0", False, None), _EvalResult(_U1_LOSES, "u1", False, None)]
+    _resume(monkeypatch, tmp_path, tmp_path / "legacy.pt", "stress", results)
+    out = capsys.readouterr().out
+    assert "WARNING: optimizer param-group mismatch in checkpoint; optimizer reset" in out
+    assert "Cross-profile resume" not in out
+    new = _load(tmp_path / "out" / "ckpt.pt")
+    assert all(_same(legacy, new, _keys(legacy, "actor.") + _keys(legacy, "critic.")))
+    assert [g["lr_scale"] for g in new["optimizer_state_dict"]["param_groups"]] == [1.0, 5.0]
+
+
+def test_train_ppo_omits_last_when_final_update_is_best(monkeypatch, tmp_path: Path) -> None:
+    base_path = _train_base(tmp_path, "stress")
+    results = [_EvalResult(_U1_LOSES, "u0", False, None), _EvalResult(_U0_WINS, "u1", False, None)]
+    arts, _ = _resume(monkeypatch, tmp_path, base_path, "stress", results)
+    assert set(arts) == ARTIFACT_NAMES  # no `last/` (and no `best_stress/` without stress scores)
+    assert json.loads(arts["train_log.json"])["best_eval_update"] == 1
+
+
+def test_critic_lr_scale_profiles_propagate_to_ppo_config() -> None:
+    assert PROFILES["bare"].critic_lr_scale == 1.0
+    assert PROFILES["stress"].critic_lr_scale == 5.0
+    assert PROFILES["polish"].critic_lr_scale == 5.0
+    # The scale lives only on the Profile; `train_ppo` reads it to build optimizer groups.
+    for prof in PROFILES.values():
+        for resumed in (False, True):
+            cfg = _make_ppo_config(prof, resumed=resumed, num_envs=2, rollout_steps=16)
+            assert not hasattr(cfg, "critic_lr_scale")
+
+
+def _drop_actor_key(state: dict) -> None:
+    del state["actor.0.weight"]
+
+
+def _add_unexpected_key(state: dict) -> None:
+    import torch
+
+    state["extra.weight"] = torch.zeros(1)
+
+
+@pytest.mark.parametrize("corrupt", [_drop_actor_key, _add_unexpected_key])
+def test_train_ppo_cross_profile_resume_rejects_key_mismatch(tmp_path: Path, corrupt) -> None:
+    base_path = _train_base(tmp_path, "bare")
+    import torch
+
+    ckpt = _load(base_path)
+    corrupt(ckpt["model_state_dict"])
+    torch.save(ckpt, base_path)
+    with pytest.raises(ValueError, match="Cross-profile checkpoint key mismatch"):
+        train_ppo(
+            max_steps=32,
+            num_envs=2,
+            rollout_steps=16,
+            eval_every_updates=0,
+            resume_ckpt=base_path,
+            profile="stress",
+        )
+
+
+def test_train_ppo_same_profile_resume_reapplies_stale_lr_scale(
+    monkeypatch, tmp_path: Path
+) -> None:
+    base_path = _train_base(tmp_path, "stress")
+    import torch
+
+    ckpt = _load(base_path)
+    ckpt["optimizer_state_dict"]["param_groups"][1]["lr_scale"] = 99.0
+    torch.save(ckpt, base_path)
+    results = [
+        _EvalResult(_U0_WINS, "u0", False, (9, -0.2)),
+        _EvalResult(_U1_LOSES, "u1", False, (9, -0.1)),
+    ]
+    _resume(monkeypatch, tmp_path, base_path, "stress", results)
+    groups = _load(tmp_path / "out" / "ckpt.pt")["optimizer_state_dict"]["param_groups"]
+    assert [g["lr_scale"] for g in groups] == [1.0, 5.0]
+    assert groups[1]["lr"] / groups[0]["lr"] == pytest.approx(5.0)
+
+
+@pytest.mark.parametrize("split", [False, True])
+def test_ppo_update_clips_each_param_group_separately(monkeypatch, split: bool) -> None:
+    torch = pytest.importorskip("torch")
+    obs_dim, act_dim, t, n = 3, 2, 2, 2
+    torch.manual_seed(0)
+    agent = _build_actor_critic(obs_dim, act_dim)
+    if split:
+        groups = [[*agent.actor.parameters(), agent.log_std], list(agent.critic.parameters())]
+    else:
+        groups = [list(agent.parameters())]
+    optimizer = torch.optim.Adam([{"params": g} for g in groups], lr=1e-4)
+    obs = np.random.default_rng(0).standard_normal((t, n, obs_dim)).astype(np.float32)
+    with torch.no_grad():
+        actions, log_probs, _, values = agent.act_and_eval(torch.from_numpy(obs))
+    zeros = np.zeros((t, n), dtype=np.float32)
+    roll = _Rollout(
+        obs,
+        actions.numpy(),
+        log_probs.numpy(),
+        np.ones((t, n), dtype=np.float32),
+        zeros,
+        zeros.astype(bool),
+        values.numpy(),
+        obs[-1].astype(np.float64),
+        [],
+        [],
+    )
+    cfg = PPOConfig(
+        num_envs=n,
+        rollout_steps=t,
+        minibatch_size=t * n,
+        lr_start=1e-4,
+        lr_end=1e-4,
+        ent_coef=0.0,
+        target_kl=1e9,  # never KL-stop: exactly one minibatch step
+        ppo_epochs=1,
+    )
+    calls: list[list[int]] = []
+    clip = torch.nn.utils.clip_grad_norm_
+
+    def spy(params, max_norm, *a, **k):
+        params = list(params)
+        calls.append([id(p) for p in params])
+        assert max_norm == cfg.max_grad_norm
+        return clip(params, max_norm, *a, **k)
+
+    monkeypatch.setattr(torch.nn.utils, "clip_grad_norm_", spy)
+    _ppo_update(agent, optimizer, roll, _RunningMeanStd((obs_dim,)), cfg)
+    assert calls == [[id(p) for p in g] for g in groups]
+    assert [len(c) for c in calls] == ([7, 6] if split else [13])  # actor 6 + log_std vs critic 6
 
 
 @pytest.mark.parametrize("bad", ["", ".", "..", "a/b", "../x", "-bad", "run id"])
@@ -390,7 +647,7 @@ def test_train_logged_persists_before_wandb_finish(monkeypatch) -> None:
     )
     monkeypatch.setattr(
         "rl.train_modal.train_ppo",
-        lambda **_k: (events.append("train") or {"a.bin": b"ok"}),
+        lambda **_k: events.append("train") or {"a.bin": b"ok"},
     )
     out = _train_logged(
         wandb_enabled=True,

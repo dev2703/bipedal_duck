@@ -1,10 +1,11 @@
 # SPDX-License-Identifier: Apache-2.0
 """Clean-room CPU PPO trainer for Modal (32 vCPU) and local `--smoke` verification.
 
-Training is configured by a named `Profile`: `bare` is the original noise-free recipe and
-`stress` adds latency, observation noise, payload and push randomization (all values `est.`
-until SysID). Modal runs land in `/artifacts/runs/<run_id>` and the local entrypoint writes to
-`rl/artifacts/candidate`; neither ever overwrites the promoted `rl/artifacts/policy.*`.
+Training is configured by a named `Profile`: `bare` is the original noise-free recipe, `stress`
+adds latency, observation noise, payload and push randomization, and `polish` is the gentler
+Stage-2 recipe without `action_delay` shock (all values `est.` until SysID). Modal runs land in
+`/artifacts/runs/<run_id>` and the local entrypoint writes to `rl/artifacts/candidate`; neither ever
+overwrites the promoted `rl/artifacts/policy.*`.
 """
 
 from __future__ import annotations
@@ -104,6 +105,7 @@ class Profile:
     resume_log_std_init: float | None = None
     resume_lr: tuple[float, float] | None = None
     resume_eval_every: int | None = None
+    critic_lr_scale: float = 1.0  # != 1.0 splits actor/critic optimizer groups and grad clipping
 
 
 PROFILES: Mapping[str, Profile] = MappingProxyType(
@@ -137,12 +139,35 @@ PROFILES: Mapping[str, Profile] = MappingProxyType(
             payloads_kg=(0.0, 0.05, CAD_HEAD_KG),
             push_dur_range=(0.15, 0.25),
             action_rate_w=0.40,
-            log_std_init=-2.5,
-            lr=(1e-4, 2e-5),
+            log_std_init=-2.0,
+            lr=(1.5e-4, 2e-5),
             ent_coef=0.0,
             target_kl=0.02,
             minibatch_size=1024,
             eval_every=25,
+            resume_log_std_init=-3.0,
+            resume_lr=(1e-4, 2e-5),
+            critic_lr_scale=5.0,
+        ),
+        # est.: Stage-2 polish from a stress checkpoint without act-delay saturation.
+        "polish": Profile(
+            name="polish",
+            imu_delay_range=(0, 1),
+            action_delay_range=(0, 0),
+            obs_noise=STRESS_NOISE,
+            noise_scale_range=(0.0, 0.25),
+            payloads_kg=(0.0, 0.05, CAD_HEAD_KG),
+            push_dur_range=(0.15, 0.25),
+            action_rate_w=0.20,
+            log_std_init=-2.0,
+            lr=(8e-5, 1.5e-5),
+            ent_coef=0.0,
+            target_kl=0.02,
+            minibatch_size=1024,
+            eval_every=10,
+            resume_log_std_init=-3.3,
+            resume_lr=(4e-5, 1e-5),
+            critic_lr_scale=5.0,
         ),
     }
 )
@@ -295,7 +320,7 @@ def _margin(rows: Any) -> float:
 
 
 def _eval_snapshot(layers: Any, obs_rms: _RunningMeanStd, profile: str = "bare") -> _EvalResult:
-    """Run the real ADR gates (plus the stress suite once all gates pass under `stress`)."""
+    """Run the real ADR gates (plus stress on non-bare profiles once all gates pass)."""
     from rl.eval_sim2sim import (
         SCENARIO_PUSH,
         SCENARIO_STAND,
@@ -311,12 +336,9 @@ def _eval_snapshot(layers: Any, obs_rms: _RunningMeanStd, profile: str = "bare")
     gated = [r for r in run_suite(policy) if r.gating]
     gated_passed = sum(r.passed for r in gated)
     all_gated = gated_passed == len(gated)
-    # Stress is the slow suite: skip it for candidates that already lose a gated row.
-    stress = (
-        run_stress_suite(policy, seed=STRESS_SELECT_SEED)
-        if profile == "stress" and all_gated
-        else []
-    )
+    # Stress is the slow suite: skip it for bare or candidates that already lose a gated row.
+    use_stress = profile != "bare"
+    stress = run_stress_suite(policy, seed=STRESS_SELECT_SEED) if use_stress and all_gated else []
     stress_passed = sum(r.passed for r in stress)
     stress_margin = _margin(stress)
     min_walk_dx = min(r.dist_x_m for r in gated if r.name.startswith("walk"))
@@ -336,7 +358,7 @@ def _eval_snapshot(layers: Any, obs_rms: _RunningMeanStd, profile: str = "bare")
         )
 
     ready = all_gated and comfortable((walk, push))
-    if profile == "stress":
+    if use_stress:
         line += f" stress={stress_passed}/{len(stress)} stress_margin={stress_margin:.2f}"
         ready = (
             ready
@@ -358,10 +380,10 @@ class _Selector:
     """Multi-objective checkpoint selection; `best` is what gets exported as the policy.
 
     `best` maximises `(gated_passed, stress_passed, -(gated_margin + 0.5 * stress_margin),
-    min_walk_dx)`. Under `stress`, the stress suite (seed `STRESS_SELECT_SEED`) runs only for
-    candidates passing every gated row. `best_stress` tracks the best `(stress_passed,
-    -stress_margin)` snapshot among those evaluations and is exported as `best_stress/*` for
-    diagnosis only; it is never auto-promoted.
+    min_walk_dx)`. On non-bare profiles (`stress`, `polish`), the stress suite (seed
+    `STRESS_SELECT_SEED`) runs only for candidates passing every gated row. `best_stress` tracks
+    the best `(stress_passed, -stress_margin)` snapshot among those evaluations and is exported as
+    `best_stress/*` for diagnosis only; it is never auto-promoted.
     """
 
     def __init__(self, profile: str, on_log: Callable[[dict[str, Any]], None] | None) -> None:
@@ -582,7 +604,9 @@ def _ppo_update(
 
             optimizer.zero_grad()
             loss.backward()
-            nn.utils.clip_grad_norm_(agent.parameters(), cfg.max_grad_norm)
+            # One group on `bare` (joint clip); actor/critic split on non-unit critic_lr_scale.
+            for pg in optimizer.param_groups:
+                nn.utils.clip_grad_norm_(pg["params"], cfg.max_grad_norm)
             optimizer.step()
 
             pg, v, ent = float(pg_loss.item()), float(v_loss.item()), float(ent_loss.item())
@@ -598,10 +622,12 @@ def _export(
     best_stress: _BestSnapshot | None,
     ckpt_extra: dict[str, Any],
     summary: dict[str, Any],
+    last_snap: _BestSnapshot | None = None,
 ) -> dict[str, bytes]:
-    """Export `policy.onnx`, `policy_weights.json`, `ckpt.pt`, `train_log.json` (+ `best_stress/`).
+    """Export `policy.onnx`, `policy_weights.json`, `ckpt.pt`, `train_log.json` (+ extras).
 
-    `agent`/`obs_rms` must already hold the selected policy. `best_stress/*` is diagnostic only.
+    `agent`/`obs_rms` must already hold the selected policy. `last/ckpt.pt` (the resumable final
+    policy when it differs from the selection) and `best_stress/*` are never auto-promoted.
     """
     import torch
 
@@ -631,20 +657,28 @@ def _export(
             )
 
         summary["onnx_parity_err"] = export_policy_files(obs_rms, "")
-        obs_mean, obs_std = obs_rms.stats()
-        torch.save(
-            {
-                "model_state_dict": agent.state_dict(),
-                "obs_mean": obs_mean.tolist(),
-                "obs_std": obs_std.tolist(),
-                "obs_count": float(obs_rms.count),
-                # Latest Adam moments, even when an earlier best-eval model is exported.
-                "optimizer_state_dict": optimizer.state_dict(),
-                "obs_clip": DEFAULT_OBS_CLIP,
-                **ckpt_extra,
-            },
-            root / "ckpt.pt",
-        )
+
+        def save_ckpt(state: Any, rms: _RunningMeanStd, path: Path) -> None:
+            mean, std = rms.stats()
+            torch.save(
+                {
+                    "model_state_dict": state,
+                    "obs_mean": mean.tolist(),
+                    "obs_std": std.tolist(),
+                    "obs_count": float(rms.count),
+                    "optimizer_state_dict": optimizer.state_dict(),
+                    "obs_clip": DEFAULT_OBS_CLIP,
+                    **ckpt_extra,
+                },
+                path,
+            )
+
+        # `ckpt.pt` holds the best-eval weights with the latest Adam moments.
+        save_ckpt(agent.state_dict(), obs_rms, root / "ckpt.pt")
+        if last_snap is not None:
+            (root / "last").mkdir(exist_ok=True)
+            names.append("last/ckpt.pt")
+            save_ckpt(last_snap.state_dict, last_snap.obs_rms, root / "last" / "ckpt.pt")
         if best_stress is not None:
             agent.load_state_dict(best_stress.state_dict)  # after ckpt.pt: it holds the selection
             names += ["best_stress/policy.onnx", "best_stress/policy_weights.json"]
@@ -711,20 +745,53 @@ def train_ppo(
         if not resume_ckpt.exists():
             raise FileNotFoundError(f"resume checkpoint not found: {resume_ckpt}")
         ckpt = torch.load(resume_ckpt, map_location="cpu", weights_only=True)
-        agent.load_state_dict(ckpt["model_state_dict"])
+        ckpt_profile = ckpt.get("profile", "bare")
+        if ckpt_profile == profile:
+            agent.load_state_dict(ckpt["model_state_dict"])
+            optimizer_state = ckpt.get("optimizer_state_dict")
+        else:  # the old critic's value scale and Adam moments don't transfer across recipes
+            print(
+                f"Cross-profile resume ({ckpt_profile} -> {profile}): "
+                "resetting critic and optimizer"
+            )
+            actor_state = {
+                k: v for k, v in ckpt["model_state_dict"].items() if not k.startswith("critic.")
+            }
+            missing, unexpected = agent.load_state_dict(actor_state, strict=False)
+            bad_missing = [k for k in missing if not k.startswith("critic.")]
+            if bad_missing or unexpected:
+                raise ValueError(
+                    f"Cross-profile checkpoint key mismatch: "
+                    f"missing={bad_missing}, unexpected={unexpected}"
+                )
         resume_std = prof.resume_log_std_init
         with torch.no_grad():
             agent.log_std.fill_(prof.log_std_init if resume_std is None else resume_std)
         obs_rms.mean = np.asarray(ckpt["obs_mean"], dtype=np.float64)
         obs_rms.var = np.asarray(ckpt["obs_std"], dtype=np.float64) ** 2
         obs_rms.count = float(ckpt.get("obs_count", 1_000_000.0))
-        optimizer_state = ckpt.get("optimizer_state_dict")
     log_std_init = agent.log_std[0].item()
-    optimizer = torch.optim.Adam(agent.parameters(), lr=cfg.lr_start, eps=1e-5)
+    groups = (
+        ((list(agent.parameters()), 1.0),)
+        if prof.critic_lr_scale == 1.0
+        else (
+            ([*agent.actor.parameters(), agent.log_std], 1.0),
+            (list(agent.critic.parameters()), prof.critic_lr_scale),
+        )
+    )
+    optimizer = torch.optim.Adam(
+        [{"params": p, "lr": cfg.lr_start * k, "lr_scale": k} for p, k in groups],
+        lr=cfg.lr_start,
+        eps=1e-5,
+    )
     if optimizer_state is not None:
-        optimizer.load_state_dict(optimizer_state)
-        for pg in optimizer.param_groups:
-            pg["lr"] = cfg.lr_start
+        if len(optimizer_state.get("param_groups", ())) == len(optimizer.param_groups):
+            optimizer.load_state_dict(optimizer_state)
+            for pg, (_, scale) in zip(optimizer.param_groups, groups, strict=True):
+                pg["lr_scale"] = scale
+                pg["lr"] = cfg.lr_start * scale
+        else:
+            print("WARNING: optimizer param-group mismatch in checkpoint; optimizer reset")
 
     t_start = time.monotonic()
     total_steps = update_idx = 0
@@ -763,8 +830,9 @@ def train_ppo(
                 break
 
             frac = min(1.0, max(total_steps / max_steps, elapsed / deadline_s))
+            lr_now = cfg.lr_start + (cfg.lr_end - cfg.lr_start) * frac
             for pg in optimizer.param_groups:
-                pg["lr"] = cfg.lr_start + (cfg.lr_end - cfg.lr_start) * frac
+                pg["lr"] = lr_now * pg.get("lr_scale", 1.0)
 
             roll = _collect_rollout(env, agent, obs_rms, raw_obs, cfg)
             raw_obs = roll.last_raw_obs
@@ -780,7 +848,7 @@ def train_ppo(
             ):
                 print(
                     f"Early stop at upd={update_idx}: all gates"
-                    f"{' + stress' if profile == 'stress' else ''}, walk/push "
+                    f"{' + stress' if profile != 'bare' else ''}, walk/push "
                     f"peak<{EARLY_STOP_PEAK_PCT:.0f}%, dx>={EARLY_STOP_DIST_M} m"
                 )
                 break
@@ -814,11 +882,14 @@ def train_ppo(
                     f"walk_dx={entry['mean_walk_dist_x']} kl={stats.approx_kl:.4f}"
                 )
 
+    last_snap = None
     if run_evals:
         if not selector.log or selector.log[-1]["update"] != update_idx:
             selector.evaluate(update_idx, agent, obs_rms)
         best = selector.best
         assert best is not None
+        if best.update != update_idx:
+            last_snap = _snapshot(agent, obs_rms, (), update_idx)
         agent.load_state_dict(best.state_dict)
         obs_rms = best.obs_rms
         print(f"Exporting best checkpoint from update {best.update} score={best.score}")
@@ -843,8 +914,13 @@ def train_ppo(
         "best_stress_update": best_stress.update if best_stress is not None else None,
         **meta,
     }
-    ckpt_extra = {"steps": total_steps, "elapsed_s": total_elapsed, "seed": seed}
-    artifacts = _export(agent, optimizer, obs_rms, best_stress, ckpt_extra, summary)
+    ckpt_extra = {
+        "steps": total_steps,
+        "elapsed_s": total_elapsed,
+        "seed": seed,
+        "profile": profile,
+    }
+    artifacts = _export(agent, optimizer, obs_rms, best_stress, ckpt_extra, summary, last_snap)
     print(
         f"Export complete: {total_steps} steps in {total_elapsed:.2f}s "
         f"({summary['throughput_sps']:.1f} steps/s), "
